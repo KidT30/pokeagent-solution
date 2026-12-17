@@ -30,6 +30,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from local_tools.runtime import child_environment, state_summary, stalled_fingerprints
 
+CHECKPOINT_SIDECARS = ('checkpoint_map_stitcher.json', 'checkpoint_milestones.json')
+AGENT_HISTORY = 'agent-state.pkl'
+
 
 def request_json(url, payload=None, timeout=30):
     body = None if payload is None else json.dumps(payload).encode()
@@ -44,29 +47,57 @@ def atomic_json(path, value):
     temp.replace(path)
 
 
+def checkpoint_digest(path):
+    if not path.is_file() or path.stat().st_size == 0:
+        raise RuntimeError(f'Missing or empty checkpoint file: {path.name}')
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def checkpoint_for(run):
     pointer = run / 'CURRENT'
     if not pointer.exists():
         raise RuntimeError(f'No saved run at {run}; use fresh explicitly.')
     name = pointer.read_text().strip()
     target = run / 'saves' / name
-    if target.parent.resolve() != (run / 'saves').resolve():
+    if not name or Path(name).name != name or name in ('.', '..') or target.is_symlink():
         raise RuntimeError('Invalid checkpoint pointer')
     manifest = json.loads((target / 'manifest.json').read_text())
     raw = target / 'checkpoint.state'
-    if hashlib.sha256(raw.read_bytes()).hexdigest() != manifest['state_sha256']:
+    if checkpoint_digest(raw) != manifest['state_sha256']:
         raise RuntimeError('Checkpoint hash mismatch; previous generations are in saves/.')
+    if 'files_sha256' in manifest:
+        files = manifest['files_sha256']
+        required = set(CHECKPOINT_SIDECARS)
+        if not isinstance(files, dict) or not required <= files.keys() <= required | {AGENT_HISTORY}:
+            raise RuntimeError('Invalid checkpoint sidecar manifest')
+        for filename, digest in files.items():
+            if checkpoint_digest(target / filename) != digest:
+                raise RuntimeError(f'Checkpoint hash mismatch: {filename}')
     return raw, manifest
 
 
 class Controller:
-    def __init__(self, args, run, log):
+    def __init__(self, args, run, log, *, resume_bundle=None):
         self.args, self.run, self.log = args, run, log
         self.url = f'http://127.0.0.1:{args.port}'
         self.mode = 'paused' if args.manual else 'running'
+        self.control_lock = threading.RLock()
+        self.control_epoch = 0
         self.commands = queue.Queue()
         self.stop_requested = False
         self.agent = None
+        self.initial_history = None
+        if args.resume:
+            raw, manifest = resume_bundle if resume_bundle is not None else checkpoint_for(run)
+            history = raw.with_name(AGENT_HISTORY)
+            if (manifest.get('scaffold') == args.scaffold
+                    and manifest.get('model_profile', 'qwen2b') == args.profile
+                    and history.is_file()
+                    and ('files_sha256' not in manifest or AGENT_HISTORY in manifest['files_sha256'])):
+                data = history.read_bytes()
+                if 'files_sha256' in manifest and hashlib.sha256(data).hexdigest() != manifest['files_sha256'][AGENT_HISTORY]:
+                    raise RuntimeError(f'Checkpoint hash mismatch: {AGENT_HISTORY}')
+                self.initial_history = data
         self.count = 0
         self.error = None
         self.last_save = None
@@ -103,7 +134,7 @@ class Controller:
         while time.monotonic() < end:
             data = request_json(self.url + '/queue_status')
             if data.get('queue_empty') and not data.get('current_action') and not data.get('release_frames_remaining', 0):
-                return
+                return data
             time.sleep(.1)
         raise TimeoutError('Emulator action queue did not settle')
 
@@ -116,9 +147,16 @@ class Controller:
 
     def resume(self):
         """Explicit Play starts a fresh stall window; preserve model/game state."""
-        self.positions.clear()
-        self.error = None
-        self.mode = 'running'
+        with self.control_lock:
+            self.control_epoch += 1
+            self.positions.clear()
+            self.error = None
+            self.mode = 'running'
+
+    def pause(self):
+        with self.control_lock:
+            self.control_epoch += 1
+            self.mode = 'paused'
 
     def save(self):
         self.idle()
@@ -129,11 +167,19 @@ class Controller:
         result = request_json(self.url + '/save_state', {'filepath': str(raw)})
         if result.get('status') != 'success' or not raw.is_file() or raw.stat().st_size < 10000:
             raise RuntimeError('Emulator checkpoint was not saved: ' + str(result))
+        files = {name: checkpoint_digest(dest / name) for name in CHECKPOINT_SIDECARS}
         snapshot = state_summary(self.state())
-        if self.agent is not None and hasattr(self.agent.agent_impl, 'state'):
-            with (dest / 'agent-state.pkl').open('wb') as stream:
-                pickle.dump(self.agent.agent_impl.state, stream)
-        manifest = {'state_sha256': hashlib.sha256(raw.read_bytes()).hexdigest(),
+        history = None
+        agent_state = getattr(getattr(self.agent, 'agent_impl', None), 'state', None)
+        if agent_state is not None:
+            history = pickle.dumps(agent_state)
+        elif self.agent is None:
+            # Manual mode keeps the resume generation's memory without loading a model.
+            history = self.initial_history
+        if history is not None:
+            (dest / AGENT_HISTORY).write_bytes(history)
+            files[AGENT_HISTORY] = checkpoint_digest(dest / AGENT_HISTORY)
+        manifest = {'state_sha256': checkpoint_digest(raw), 'files_sha256': files,
                     'summary': snapshot, 'decisions_this_session': self.count,
                     'scaffold': self.args.scaffold, 'model_profile':self.args.profile, 'saved_at': datetime.now().isoformat(),
                     'assisted_start_state': self.args.start_state}
@@ -153,26 +199,35 @@ class Controller:
         from agent import Agent
         model_name=os.environ.get('POKEAGENT_OLLAMA_MODEL',os.environ['POKEAGENT_MODEL_DIR'])
         self.log.info('Loading local model profile %s: %s',self.args.profile,model_name)
-        self.agent = Agent(SimpleNamespace(backend='local', model_name=model_name, scaffold=self.args.scaffold))
-        if self.args.resume:
-            raw, manifest = checkpoint_for(self.run)
-            history = raw.parent / 'agent-state.pkl'
-            if history.exists() and manifest.get('scaffold') == self.args.scaffold and manifest.get('model_profile','qwen2b') == self.args.profile:
-                # This pickle is generated exclusively in this user-owned run.
-                with history.open('rb') as stream:
-                    self.agent.agent_impl.state = pickle.load(stream)
-                self.log.info('Restored local agent memory from %s', history.parent.name)
+        agent = Agent(SimpleNamespace(backend='local', model_name=model_name, scaffold=self.args.scaffold))
+        if self.initial_history is not None:
+            # Local, user-owned checkpoint only; never load a third-party pickle.
+            if not hasattr(agent.agent_impl, 'state'):
+                raise RuntimeError('Selected scaffold does not support persisted agent memory')
+            setattr(agent.agent_impl, 'state', pickle.loads(self.initial_history))
+            self.log.info('Restored local agent memory from the selected resume generation')
+        self.agent = agent
 
-    def apply(self, buttons):
+    def apply(self, buttons, *, expected_scene=None, action_id=None):
         allowed = {'A','B','START','SELECT','UP','DOWN','LEFT','RIGHT','L','R','WAIT'}
         if isinstance(buttons, str):
             buttons = [x.strip().upper() for x in buttons.split(',')]
         if not isinstance(buttons, list) or not 1 <= len(buttons) <= 10 or any(x not in allowed for x in buttons):
             raise ValueError(f'Invalid parsed action: {buttons!r}')
         self.idle()
-        response = request_json(self.url + '/action', {'buttons': buttons})
-        self.idle()
-        return response
+        payload: dict[str, object] = {'buttons': buttons}
+        if action_id is not None:
+            payload.update(expected_scene=expected_scene, action_id=action_id)
+        response = request_json(self.url + '/action', payload)
+        if response.get('status') != 'success' or response.get('actions_queued') != len(buttons):
+            raise RuntimeError('Emulator did not acknowledge the submitted input')
+        settled = self.idle()
+        if action_id is None:
+            return True
+        receipt = settled.get('last_action_result') or {}
+        if receipt.get('action_id') != action_id or receipt.get('status') not in ('applied', 'stale'):
+            raise RuntimeError('No matching final receipt for emulator input')
+        return receipt['status'] == 'applied'
 
     def cycle(self):
         while not self.stop_requested:
@@ -189,7 +244,7 @@ class Controller:
                     if name == 'save':
                         self.save()
                     elif name == 'manual':
-                        self.mode = 'paused'
+                        self.pause()
                         self.apply(payload['buttons'])
                         self.state()  # Refresh the display after a manual input.
                     elif name == 'stop':
@@ -199,36 +254,62 @@ class Controller:
                     time.sleep(.1)
                     continue
                 self.initialise_agent()
-                if self.mode != 'running' or self.stop_requested:
-                    continue
+                agent = self.agent
+                if agent is None:
+                    raise RuntimeError('Local agent did not initialize')
+                with self.control_lock:
+                    if self.mode != 'running' or self.stop_requested:
+                        continue
+                    epoch = self.control_epoch
                 self.idle()
                 before = self.state()
                 from PIL import Image
                 encoded = (before.get('visual') or {}).get('screenshot_base64')
                 if not encoded:
                     raise RuntimeError('Actual emulator screenshot is missing')
+                from utils.control_scene import scene_identity
+
+                expected_scene = scene_identity(before)
                 frame = Image.open(io.BytesIO(base64.b64decode(encoded))).convert('RGB')
                 before['frame'] = frame
                 start = time.monotonic()
-                result = self.agent.step(before)
+                result = agent.step(before)
                 latency = time.monotonic()-start
                 if not isinstance(result, dict) or not result.get('action'):
                     raise RuntimeError('Agent returned no validated action dictionary')
-                if self.mode != 'running' or self.stop_requested:
-                    self.log.info('Paused/stopped during inference; discarded pending action')
-                    continue
-                observed = state_summary(self.state())
-                pre = state_summary(before)
-                if observed['position'] != pre['position'] or observed['map'] != pre['map']:
+                with self.control_lock:
+                    if self.control_epoch != epoch or self.mode != 'running' or self.stop_requested:
+                        self.log.info('Controls changed during inference; discarded pending action')
+                        continue
+                observed = self.state()
+                if scene_identity(observed) != expected_scene:
                     self.log.info('Scene changed during inference; discarding stale action')
                     continue
-                self.apply(result['action'])
-                after = state_summary(self.state())
+                buttons = result['action']
+                if isinstance(buttons, str):
+                    buttons = [token.strip().upper() for token in buttons.split(',')]
+                # One input per observation. Pause acknowledges only after any already
+                # submitted input has reached its frame boundary, never mid-dispatch.
+                buttons = buttons[:1] if isinstance(buttons, list) else buttons
+                action_id = uuid.uuid4().hex
+                with self.control_lock:
+                    if self.control_epoch != epoch or self.mode != 'running' or self.stop_requested:
+                        self.log.info('Controls changed during recheck; discarded pending action')
+                        continue
+                    if not self.apply(buttons, expected_scene=expected_scene, action_id=action_id):
+                        self.log.info('Emulator scene changed before input; action discarded')
+                        continue
+                after_state = self.state()
+                feedback = getattr(agent.agent_impl, 'record_action_outcome', None)
+                if feedback is not None:
+                    feedback(observed, after_state, buttons, result.get('reasoning'))
+                pre = state_summary(observed)
+                after = state_summary(after_state)
                 self.count += 1
                 self.latencies.append(latency)
-                backend = self.agent.vlm.backend
+                backend = agent.vlm.backend
                 record = {'decision': self.count, 'time': datetime.now().isoformat(),
-                          'mode': self.mode, 'before': pre, 'action': result['action'], 'after': after,
+                          'mode': self.mode, 'before': pre, 'action': buttons, 'action_id': action_id, 'after': after,
                           'latency_seconds': round(latency, 3), 'reasoning': result.get('reasoning'),
                           'device': str(getattr(backend, 'device', None)),
                           'metrics': getattr(backend, 'last_metrics', None)}
@@ -238,7 +319,7 @@ class Controller:
                                           after['game_state'], after['dialogue'], after['party']], sort_keys=True)
                 self.positions.append(fingerprint)
                 self.log.info('Decision %d action=%s latency=%.2fs map=%s position=%s',
-                              self.count, result['action'], latency, after['map'], after['position'])
+                              self.count, buttons, latency, after['map'], after['position'])
                 if self.count % 5 == 0:
                     self.save()
                 # An unchanged progress cycle is a visible pause, not fake success.
@@ -251,14 +332,16 @@ class Controller:
                 self.bound_logs()
             except Exception as exc:
                 self.error = f'{type(exc).__name__}: {exc}'
-                self.mode = 'paused'
+                self.pause()
                 self.log.exception('Visible pause: %s', self.error)
                 atomic_json(self.run / 'last-error.json', {'error': self.error, 'time': datetime.now().isoformat()})
                 if self.args.limit_decisions:
                     self.stop_requested = True
         try:
             self.save()
-        except Exception:
+        except Exception as exc:
+            failure = f'Shutdown save failed: {type(exc).__name__}: {exc}'
+            self.error = f'{self.error}; {failure}' if self.error else failure
             self.log.exception('Shutdown save failed; previous generation remains intact')
         atomic_json(self.run / 'session-result.json', self.status())
 
@@ -318,13 +401,14 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(min(int(self.headers.get('Content-Length','0')),4096)) or b'{}')
             name = self.path.strip('/')
             if name == 'pause':
-                self.controller.mode = 'paused'
+                self.controller.pause()
             elif name == 'play':
                 self.controller.resume()
             elif name in ('save','manual','stop'):
-                if name in ('manual','stop'):
-                    self.controller.mode = 'paused'
-                self.controller.commands.put((name,data))
+                with self.controller.control_lock:
+                    if name in ('manual','stop'):
+                        self.controller.pause()
+                    self.controller.commands.put((name,data))
             else:
                 return self.send({'error':'not found'},404)
             self.send({'accepted':name,'mode':self.controller.mode},202)
@@ -359,9 +443,8 @@ def main():
         os.execve(str(ROOT/'.venv/bin/python'), [str(ROOT/'.venv/bin/python'),__file__,*sys.argv[1:]], environment)
     if args.fresh and run.exists() and any(run.iterdir()):
         parser.error(f'Refusing to overwrite existing run: {run}')
-    restore = None
-    if args.resume:
-        restore, _ = checkpoint_for(run)
+    resume_bundle = checkpoint_for(run) if args.resume else None
+    restore = resume_bundle[0] if resume_bundle is not None else None
     run.mkdir(parents=True, exist_ok=True)
     (run/'tmp').mkdir(exist_ok=True)
     lock = (root_runtime/'session.lock').open('a+')
@@ -380,6 +463,7 @@ def main():
     log.setLevel(logging.INFO)
     log.addHandler(handler)
     log.addHandler(logging.StreamHandler())
+    control = Controller(args, run, log, resume_bundle=resume_bundle)
     cmd = [sys.executable,'-m','server.app','--port',str(args.port)]
     if restore or args.start_state:
         cmd += ['--load-state',str(restore or Path(args.start_state).resolve())]
@@ -388,12 +472,12 @@ def main():
         for line in proc.stdout:
             log.info('server: %s',line.rstrip())
     threading.Thread(target=pump,daemon=True).start()
-    control = Controller(args,run,log)
     Handler.controller = control
     web = None
     def stop(signum,frame):
-        control.mode = 'paused'
-        control.stop_requested = True
+        with control.control_lock:
+            control.pause()
+            control.stop_requested = True
     signal.signal(signal.SIGTERM,stop)
     signal.signal(signal.SIGINT,stop)
     try:

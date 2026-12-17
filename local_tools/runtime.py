@@ -34,7 +34,7 @@ def state_summary(state):
     return {
         'position': player.get('position'),
         'map': {key: map_data.get(key) for key in ('map_id', 'map_bank', 'map_number', 'location')},
-        'player_name': player.get('name'), 'party': game.get('party'),
+        'player_name': player.get('name'), 'party': player.get('party', game.get('party')),
         'battle': game.get('is_in_battle'), 'game_state': game.get('game_state'),
         'badges': game.get('badges'), 'milestones': state.get('milestones'),
         'dialogue': game.get('dialog_text'),

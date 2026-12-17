@@ -16,14 +16,24 @@ env -u PYTHONPATH \
   tests/test_local_backend_contract.py \
   tests/test_local_server_contract.py \
   tests/test_local_runtime.py \
-  tests/test_react_agent.py -q
+  tests/test_react_agent.py \
+  tests/test_simple_action_outcomes.py \
+  tests/test_action_execution_contract.py \
+  tests/test_native_checkpoint_lineage.py \
+  tests/test_story_milestone_evidence.py \
+  tests/test_supervisor_action_integrity.py \
+  tests/test_supervisor_checkpoint_generation.py -q
 
 node tests/viewer_fps_contract.cjs
 HANG_FIRST_FRAME=1 node tests/viewer_fps_contract.cjs
 node tests/viewer_theme_contract.cjs
 ```
 
-Recorded against the **clean publication source snapshot** on 2026-12-17:
+Set `POKEAGENT_TEST_ROM` to an absolute path to a private English Emerald rev 0 ROM to include the native round-trip test. It runs in its own process with a scratch copy of the ROM. The native test checks the checkpoint and story flag decoder using controlled evidence; it does not play through those story events.
+
+After the action and checkpoint integrity fixes: **193 passed, 1 skipped, 44 subtests passed** with the ROM test enabled (the hosted Gemini test was skipped). A separate copied-ROM launcher smoke test confirmed that an obsolete scene was rejected, a matching `WAIT` settled, and both fresh and resumed manual sessions wrote verified checkpoint generations and stopped cleanly. No model or live session was used.
+
+Earlier verification against the **clean publication source snapshot** on 2026-12-17:
 
 - Python: **115 passed, 1 skipped, 44 subtests passed**, 2.53 seconds.
 - Normal deterministic browser scheduler: 90 image loads in 3 simulated seconds, **30 FPS**.
@@ -47,6 +57,9 @@ These tests include mocks/synthetic fixtures by design. Passing them does not es
 | `test_frame_transport.py` | PNG/status service does not depend on blocking emulator state HTTP calls |
 | `test_ocr_visibility_performance.py` | Visibility decisions/debug behavior retained; normal-mode image analysis avoids the diagnostic pause |
 | `test_react_agent.py` | Inherited ReAct unit behavior; not an autonomous acceptance run |
+| `test_simple_action_outcomes.py`, `test_supervisor_action_integrity.py`, `test_action_execution_contract.py` | Actual versus proposed inputs, mode and Pause changes, and receipt after the final release frame |
+| `test_native_checkpoint_lineage.py`, `test_supervisor_checkpoint_generation.py` | Native map/milestone restore and rewind; manifest hashes, manual-only history preservation, and final-save errors |
+| `test_story_milestone_evidence.py` | Stock Emerald badge and story flags; location alone does not award those splits |
 | `viewer_fps_contract.cjs` | Deterministic single-image pacing and optional hung-request recovery |
 | `viewer_theme_contract.cjs` | Local theme/assets, retained controls, accessibility and scheduling contracts |
 

@@ -23,9 +23,9 @@ The supervisor owns one headless `server.app` child process, the loopback viewer
 1. Read actual state and screenshot from the emulator API.
 2. Convert the real image for the selected local vision backend.
 3. Require a validated, bounded button decision; invalid/truncated inference is an error, not an invented A/WAIT action.
-4. Recheck map/position before applying an inferred action. Discard actions made stale by manual controls or state changes, or whose inference completed after pause/stop.
-5. Apply inputs through the queue and observe their result.
-6. Record the decision, update the state-panel observation, periodically checkpoint and check for repeated cycles.
+4. Recheck the observed scene and control revision before submitting one input. Pause, Play and manual control invalidate decisions from an older revision.
+5. The emulator checks the expected scene again when the queued input would begin. The supervisor waits for a matching terminal receipt before reading the result; a stale or unconfirmed input is not learned as an executed move.
+6. Record the confirmed input and observed outcome, update the state panel, periodically checkpoint and check for repeated cycles.
 
 The frame loop keeps running while inference is busy. Pause stops the controller's decisions, not passive emulator animations. State requests are not an atomic freeze of every game field. Neither a successful input request nor an animated frame establishes story progress.
 
@@ -91,6 +91,6 @@ Each completed save generation lives at:
 
 The actual filenames are determined by the checkpoint writer. `CURRENT` atomically selects a completed generation; its state hash is checked on resume. Failed resume does not silently start a new game. New saves do not overwrite older generations.
 
-Only the raw checkpoint's SHA-256 is validated on resume, not every sidecar or pickle. Map-sidecar errors can be logged without invalidating the raw state, so this is not a fully transactional/hash-verified bundle of every metadata file. Preserve complete generations and inspect save warnings.
+New generations include and hash the raw state, map and milestone sidecars, and optional agent memory. The pointer only changes after those files exist; resume verifies their hashes. Older generations without sidecar hashes still load if the raw state matches, but absent sidecars do not inherit later runtime-cache progress. Preserve complete generations.
 
-Persisted agent history is profile/scaffold-specific; switching from 2B to 7B preserves the emulator checkpoint but does not import mismatched model history. This mechanism captures an agent's `.state` attribute; ReAct's separate history/memory are not persisted by it. Agent-history pickle files are private local state, not portable untrusted interchange: load only generations you trust.
+Persisted agent history is profile/scaffold-specific; switching from 2B to 7B preserves the emulator checkpoint but does not import mismatched model history. Saving in manual mode before loading a model carries over compatible history from the selected generation. This mechanism captures an agent's `.state` attribute; ReAct's separate history/memory are not persisted by it. Agent-history pickle files are private local state, not portable untrusted interchange: load only generations you trust.

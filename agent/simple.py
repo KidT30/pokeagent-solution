@@ -30,6 +30,8 @@ Configuration defaults (can be customized):
 - Automatic memory management to stay within LLM context limits
 """
 
+import base64
+import io
 import logging
 import os
 import re
@@ -37,12 +39,13 @@ import sys
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Optional, Sequence, Tuple, Union
 import numpy as np
 from PIL import Image
 
 from utils.state_formatter import format_state_for_llm
 from utils.agent_helpers import update_server_metrics
+from utils.control_scene import scene_identity
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +55,9 @@ DEFAULT_MAX_RECENT_ACTIONS = 50    # Recent button presses
 DEFAULT_HISTORY_DISPLAY_COUNT = 30 # Number of history entries shown to LLM
 DEFAULT_ACTIONS_DISPLAY_COUNT = 40 # Number of recent actions shown to LLM
 DEFAULT_MOVEMENT_MEMORY_CLEAR_INTERVAL = 30  # Clear movement memory after N actions (0 = never clear)
+MOVEMENT_DELTAS = {"UP": (0, -1), "DOWN": (0, 1), "LEFT": (-1, 0), "RIGHT": (1, 0)}
+PROPOSAL_BUTTONS = {*MOVEMENT_DELTAS, "A", "B", "START", "SELECT", "WAIT"}
+APPLIED_BUTTONS = PROPOSAL_BUTTONS | {"L", "R"}
 
 def configure_simple_agent_defaults(max_history_entries: int = None, max_recent_actions: int = None, 
                                   history_display_count: int = None, actions_display_count: int = None,
@@ -349,49 +355,47 @@ class SimpleAgent:
         logger.info(f"Initialized {len(storyline_objectives)} storyline objectives for Emerald progression (up to first gym)")
         
     def get_game_context(self, game_state: Dict[str, Any]) -> str:
-        """Determine current game context (overworld, battle, menu, dialogue)"""
-        try:
-            # Check if in title sequence first
-            player_location = game_state.get("player", {}).get("location", "")
-            if player_location == "TITLE_SEQUENCE":
-                return "title"
-            
-            # Check game state for title/intro
-            game_state_value = game_state.get("game", {}).get("game_state", "").lower()
-            if "title" in game_state_value or "intro" in game_state_value:
-                return "title"
-            
-            # Check if player name is not set (indicates title sequence)
-            player_name = game_state.get("player", {}).get("name", "").strip()
-            if not player_name or player_name == "????????":
-                return "title"
-            
-            # Check if in battle
-            is_in_battle = game_state.get("game", {}).get("is_in_battle", False)
-            if is_in_battle:
-                logger.debug(f"Detected battle context")
-                return "battle"
-            
-            # Check if dialogue is active
-            dialogue_state = game_state.get("game", {}).get("dialogue", {})
-            if dialogue_state.get("active", False) or dialogue_state.get("text", "").strip():
-                return "dialogue"
-            
-            # Check if in menu (simplified detection)
-            # Could be enhanced with more sophisticated menu detection
-            player_state = game_state.get("player", {})
-            if player_state.get("in_menu", False):
-                return "menu"
-            
-            # Default to overworld
-            return "overworld"
-            
-        except Exception as e:
-            logger.warning(f"Error determining game context: {e}")
-            return "unknown"
+        """Read the emulator mode, including dialogue detected over the field."""
+        player = game_state.get("player") or {}
+        game = game_state.get("game") or {}
+        atomic_scene = "control_scene" in game_state
+        if atomic_scene:
+            mode = scene_identity(game_state)["mode"]
+            if mode != "overworld":
+                return "dialogue" if mode == "dialog" else mode or "unknown"
+        else:
+            mode = str(game.get("game_state") or "").strip().lower()
+        if player.get("location") == "TITLE_SEQUENCE" or "title" in mode or "intro" in mode:
+            return "title"
+        if mode == "battle" or game.get("is_in_battle"):
+            return "battle"
+        if mode == "menu" or player.get("in_menu"):
+            return "menu"
+        detected = game.get("dialogue_detected") or {}
+        legacy_dialogue = game.get("dialogue") or {}
+        if (mode in {"dialog", "dialogue"} or detected.get("has_dialogue") or
+                legacy_dialogue.get("active") or (legacy_dialogue.get("text") or "").strip()):
+            return "dialogue"
+        if mode:
+            return "overworld" if mode == "overworld" else "unknown"
+        if not (player.get("name") or "").strip() or player.get("name") == "????????":
+            return "title"
+        # Older callers may not send a mode; never use this fallback as proof of movement control.
+        return "overworld" if os.getenv("POKEAGENT_OFFLINE") != "1" else "unknown"
+
+    def _confirmed_overworld(self, game_state: Dict[str, Any]) -> bool:
+        game = game_state.get("game") or {}
+        mode = (scene_identity(game_state)["mode"] if "control_scene" in game_state else
+                str(game.get("game_state") or "").strip().lower())
+        return mode == "overworld" and self.get_game_context(game_state) == "overworld"
     
     def get_player_coords(self, game_state: Dict[str, Any]) -> Optional[Tuple[int, int]]:
         """Extract player coordinates from game state"""
+        if "control_scene" in game_state:
+            position = scene_identity(game_state)["position"]
+            if position and position["x"] >= 0 and position["y"] >= 0:
+                return position["x"], position["y"]
+            return None
         try:
             player = game_state.get("player", {})
             # Try position.x/y first (standard format)
@@ -399,25 +403,22 @@ class SimpleAgent:
             if position:
                 x = position.get("x")
                 y = position.get("y")
-                if x is not None and y is not None:
+                if type(x) is int and type(y) is int and x >= 0 and y >= 0:
                     return (x, y)
             
             # Fallback: try direct x/y on player
             x = player.get("x")
             y = player.get("y")
-            if x is not None and y is not None:
+            if type(x) is int and type(y) is int and x >= 0 and y >= 0:
                 return (x, y)
         except Exception as e:
             logger.warning(f"Error getting player coords: {e}")
         return None
     
     def get_map_id(self, game_state: Dict[str, Any]) -> Optional[int]:
-        """Extract map ID from game state"""
-        try:
-            return game_state.get("map", {}).get("id")
-        except Exception as e:
-            logger.warning(f"Error getting map ID: {e}")
-        return None
+        """Read the raw map identity, falling back to stitched and legacy IDs."""
+        map_id = scene_identity(game_state)["map_id"]
+        return map_id if type(map_id) is int else None
     
     def add_objective(self, description: str, objective_type: str, target_value: Any = None) -> str:
         """Add a new objective and return its ID"""
@@ -490,7 +491,7 @@ class SimpleAgent:
                 should_complete = True
                 notes = "Started dialogue"
             
-            elif obj.objective_type == "map" and map_id and obj.target_value:
+            elif obj.objective_type == "map" and map_id is not None and obj.target_value is not None:
                 # Check if player reached target map
                 if map_id == obj.target_value:
                     should_complete = True
@@ -530,38 +531,10 @@ class SimpleAgent:
         return completed_ids
     
     def detect_stuck_pattern(self, coords: Optional[Tuple[int, int]], context: str, game_state: Dict[str, Any] = None) -> bool:
-        """Detect if the agent appears to be stuck in a location/context"""
-        # Don't trigger stuck detection during contexts where staying in place is expected
-        if context in ["battle", "dialogue", "menu", "title"]:
-            logger.debug(f"Skipping stuck detection - context: {context}")
-            return False
-        
-        # Need valid coordinates for stuck detection
-        if not coords or coords[0] is None or coords[1] is None:
-            return False
-        
-        # Check for title sequence if game state is available
-        if game_state:
-            # Check if in title sequence (no player name or invalid coordinates)
-            player_name = game_state.get("player", {}).get("name", "").strip()
-            if not player_name or player_name == "????????":
-                return False
-                
-            # Check if game state indicates title/intro
-            game_state_value = game_state.get("game", {}).get("game_state", "").lower()
-            if "title" in game_state_value or "intro" in game_state_value:
-                return False
-            
-            # Check location for title sequence
-            player_location = game_state.get("player", {}).get("location", "")
-            if player_location == "TITLE_SEQUENCE":
-                return False
-            
-        key = f"{coords[0]}_{coords[1]}_{context}"
-        self.state.stuck_detection[key] = self.state.stuck_detection.get(key, 0) + 1
-        
-        # Consider stuck if we've been in the same location/context for 8+ consecutive steps
-        return self.state.stuck_detection[key] >= 8
+        """Read the count of settled actions without leaving this map/tile."""
+        map_id = self.get_map_id(game_state or {})
+        return (context == "overworld" and coords is not None and map_id is not None and
+                self.state.stuck_detection.get(self._tile_key(coords, map_id), 0) >= 8)
     
     def is_black_frame(self, frame) -> bool:
         """
@@ -609,6 +582,19 @@ class SimpleAgent:
         except Exception as e:
             logger.warning(f"Error checking for black frame: {e}")
             return False  # On error, assume not black to continue processing
+
+    def _outcome_frame_is_clear(self, state: Dict[str, Any]) -> bool:
+        frame = state.get("frame")
+        visual = state.get("visual") or {}
+        if frame is None:
+            frame = visual.get("screenshot")
+        if frame is None and (encoded := visual.get("screenshot_base64")):
+            try:
+                with Image.open(io.BytesIO(base64.b64decode(encoded, validate=True))) as image:
+                    return not self.is_black_frame(image.convert("RGB"))
+            except (TypeError, ValueError, OSError):
+                return False
+        return not self.is_black_frame(frame)
     
     def get_relevant_history_summary(self, current_context: str, coords: Optional[Tuple[int, int]]) -> str:
         """Get a concise summary of relevant recent history"""
@@ -624,7 +610,8 @@ class SimpleAgent:
         summary_lines = []
         for i, entry in enumerate(recent_entries, 1):
             coord_str = f"({entry.player_coords[0]},{entry.player_coords[1]})" if entry.player_coords else "(?)"
-            summary_lines.append(f"{i}. {entry.context} at {coord_str}: {entry.action_taken}")
+            room = f"map {entry.map_id} " if entry.map_id is not None else ""
+            summary_lines.append(f"{i}. {entry.context} at {room}{coord_str}: {entry.action_taken}")
         
         return "\n".join(summary_lines)
     
@@ -636,7 +623,7 @@ class SimpleAgent:
             
         if self.detect_stuck_pattern(coords, context, game_state):
             return "\n⚠️ WARNING: You appear to be stuck at this location/context. Try a different approach!\n" \
-                   "💡 TIP: If you try an action like RIGHT but coordinates don't change from (X,Y) to (X+1,Y), there's likely an obstacle. Check the map around player P for walls (#) or other barriers blocking your path."
+                   "💡 TIP: No displacement is not proof of a wall. Check for NPCs, dialogue, or another route."
         return ""
     
     def create_game_state_summary(self, game_state: Dict[str, Any]) -> str:
@@ -653,7 +640,7 @@ class SimpleAgent:
             
             # Map info
             map_id = self.get_map_id(game_state)
-            if map_id:
+            if map_id is not None:
                 summary_parts.append(f"Map {map_id}")
             
             # Context-specific info
@@ -661,7 +648,7 @@ class SimpleAgent:
             if context == "battle":
                 summary_parts.append("In battle")
             elif context == "dialogue":
-                dialogue_text = game_info.get("dialogue", {}).get("text", "")
+                dialogue_text = game_info.get("dialog_text") or (game_info.get("dialogue") or {}).get("text")
                 if dialogue_text:
                     summary_parts.append(f"Dialogue: {dialogue_text}")
             
@@ -688,33 +675,29 @@ class SimpleAgent:
                 raise ValueError("No frame available for offline SimpleAgent")
             return {"action": "WAIT", "reasoning": "No frame available"}
         
-        action = self.process_step(frame, game_state)
-        return {"action": action, "reasoning": "Simple agent decision"}
-    
-    def process_step(self, frame, game_state: Dict[str, Any]) -> str:
-        """
-        Main processing step for simple mode with history tracking
-        
-        Args:
-            frame: Current game frame (PIL Image or similar)
-            game_state: Complete game state dictionary
-            
-        Returns:
-            Action string or list of actions
-        """
+        action, reasoning = self._propose_step(frame, game_state)
+        return {"action": action, "reasoning": reasoning}
+
+    def process_step(self, frame, game_state: Dict[str, Any]) -> Union[str, List[str]]:
+        """Compatibility entry point returning only the proposed action."""
+        return self._propose_step(frame, game_state)[0]
+
+    def _propose_step(self, frame, game_state: Dict[str, Any]) -> Tuple[Union[str, List[str]], str]:
+        """Read the frame and state, then propose an action."""
+        offline = os.getenv("POKEAGENT_OFFLINE") == "1"
         # CRITICAL: Validate frame before any VLM processing
         if frame is None:
             logger.error("🚫 CRITICAL: SimpleAgent.process_step called with None frame - cannot proceed")
-            if os.getenv("POKEAGENT_OFFLINE") == "1":
+            if offline:
                 raise ValueError("No frame available for offline SimpleAgent")
-            return "WAIT"
+            return "WAIT", "No frame available"
         
         # Validate frame is a proper image
         if not (hasattr(frame, 'save') or hasattr(frame, 'shape')):
             logger.error(f"🚫 CRITICAL: SimpleAgent.process_step called with invalid frame type {type(frame)} - cannot proceed")
-            if os.getenv("POKEAGENT_OFFLINE") == "1":
+            if offline:
                 raise ValueError("Invalid frame for offline SimpleAgent")
-            return "WAIT"
+            return "WAIT", "Invalid frame"
         
         # Additional PIL Image validation
         if hasattr(frame, 'size'):
@@ -724,19 +707,16 @@ class SimpleAgent:
                 width, height = frame.size
             if width <= 0 or height <= 0:
                 logger.error(f"🚫 CRITICAL: SimpleAgent.process_step called with invalid frame size {width}x{height} - cannot proceed")
-                if os.getenv("POKEAGENT_OFFLINE") == "1":
+                if offline:
                     raise ValueError("Invalid frame size for offline SimpleAgent")
-                return "WAIT"
+                return "WAIT", "Invalid frame size"
         
         # Check for black frame (transition screen)
         if self.is_black_frame(frame):
             logger.info("⏳ Black frame detected (likely a transition), waiting for next frame...")
-            return "WAIT"  # Return WAIT to skip this frame and wait for the next one
+            return "WAIT", "Transition or black frame"
         
         try:
-            # Increment step counter
-            self.state.step_counter += 1
-            
             # Get current state info
             coords = self.get_player_coords(game_state)
             context = self.get_game_context(game_state)
@@ -747,8 +727,8 @@ class SimpleAgent:
             
             # Get movement memory for the current area
             movement_memory = ""
-            if coords:
-                movement_memory = self.get_area_movement_memory(coords)
+            if coords is not None and map_id is not None and context == "overworld":
+                movement_memory = self.get_area_movement_memory(coords, map_id=map_id)
             
             # Check for objective completion first
             self.check_objective_completion(game_state)
@@ -766,44 +746,16 @@ class SimpleAgent:
             completed_objectives_list = self.get_completed_objectives()
             objectives_summary = self._format_objectives_for_llm(active_objectives, completed_objectives_list)
             
-            # Build pathfinding rules section (only if not in title sequence)
+            # Map collisions do not constrain menu, dialogue, or battle input.
             pathfinding_rules = ""
-            if context != "title":
-                pathfinding_rules = """
-🚨 PATHFINDING RULES:
-1. **SINGLE STEP FIRST**: Always prefer single actions (UP, DOWN, LEFT, RIGHT, A, B) unless you're 100% certain about multi-step paths
-2. **CHECK EVERY STEP**: Before chaining movements, verify EACH step in your sequence using the MOVEMENT PREVIEW and map
-3. **BLOCKED = STOP**: If ANY step shows BLOCKED in the movement preview, the entire sequence will fail
-4. **NO BLIND CHAINS**: Never chain movements through areas you can't see or verify as walkable
-5. **PERFORM PATHFINDING**: Find a path to a target location (X',Y') from the player position (X,Y) on the map. DO NOT TRAVERSE THROUGH OBSTACLES (#) -- it will not work.
-
-💡 SMART MOVEMENT STRATEGY:
-- Use MOVEMENT PREVIEW to see exactly what happens with each direction
-- If your target requires multiple steps, plan ONE step at a time
-- Only chain 2-3 moves if ALL intermediate tiles are confirmed WALKABLE
-- When stuck, try a different direction rather than repeating the same blocked move
-- After moving in a direction, you will be facing that direction for interactions with NPCs, etc.
-
-EXAMPLE - DON'T DO THIS:
-❌ "I want to go right 5 tiles" → "RIGHT, RIGHT, RIGHT, RIGHT, RIGHT" (may hit wall on step 2!)
-
-EXAMPLE - DO THIS INSTEAD:
-✅ Check movement preview → "RIGHT shows (X+1,Y) WALKABLE" → "RIGHT" (single safe step)
-✅ Next turn, check again → "RIGHT shows (X+2,Y) WALKABLE" → "RIGHT" (another safe step)
-
-💡 SMART NAVIGATION:
-- The Player's sprite in the visual frame is located at the coordinates (X,Y) in the game state. Objects in the visual frame should be represented in relation to the Player's sprite.
-- Check the VISUAL FRAME for NPCs (people/trainers) and other objects like clocks before moving - they're not always on the map! NPCs may block movement even when the movement preview shows them as walkable.
-- Review MOVEMENT MEMORY for locations where you've failed to move before
-- Only explore areas marked with ? (these are confirmed explorable edges)
-- Avoid areas surrounded by # (walls) - they're fully blocked
-- Use doors (D), stairs (S), or walk around obstacles when pathfinding suggests it
-
-💡 NPC & OBSTACLE HANDLING:
-- If you see NPCs in the image, avoid walking into them or interact with A/B if needed
-- If a movement fails (coordinates don't change), that location likely has an NPC or obstacle
-- Use your MOVEMENT MEMORY to remember problem areas and plan around them
-- NPCs can trigger battles or dialogue, which may be useful for objectives
+            if self._confirmed_overworld(game_state):
+                navigation = ", ".join(f"{direction}={self._movement_status(direction, game_state)}"
+                                       for direction in MOVEMENT_DELTAS)
+                pathfinding_rules = f"""
+OVERWORLD NAVIGATION CHECK (raw adjacent tiles): {navigation}
+- Plan one input before observing again. Avoid confirmed blocks; a warp or an unknown edge may be worth one step.
+- The map display is approximate. Look for NPCs, doors and objects in the actual frame before choosing an input.
+- MOVEMENT MEMORY reports previous outcomes, not permanent walls. Try a different route if a move repeatedly makes no progress.
 """
 
             # Create enhanced prompt with objectives, history context and chain of thought request
@@ -828,7 +780,7 @@ CURRENT GAME STATE:
 
 {stuck_warning}
 
-Available actions: A, B, START, SELECT, UP, DOWN, LEFT, RIGHT
+Available actions: A, B, START, SELECT, UP, DOWN, LEFT, RIGHT, WAIT
 
 IMPORTANT: Please think step by step before choosing your action. Structure your response like this:
 
@@ -850,7 +802,7 @@ REASONING:
 [Explain why you're choosing this specific action. Reference the MOVEMENT PREVIEW and MOVEMENT MEMORY sections. Check the visual frame for NPCs before moving. If you see NPCs in the image, avoid walking into them. Consider any failed movements or known obstacles from your memory.]
 
 ACTION:
-[Your final action choice - PREFER SINGLE ACTIONS like 'RIGHT' or 'A'. Only use multiple actions like 'UP, UP, RIGHT' if you've verified each step is WALKABLE in the movement preview and map.]
+[Choose one button (e.g. RIGHT or A), or WAIT.]
 
 {pathfinding_rules}
 
@@ -879,112 +831,106 @@ Context: {context} | Coords: {coords} """
                     print(f"🔍 VLM response received: {response[:100]}..." if len(response) > 100 else f"🔍 VLM response: {response}")
                 except Exception as e:
                     print(f"❌ VLM call failed: {e}")
-                    if os.getenv("POKEAGENT_OFFLINE") == "1":
+                    if offline:
                         raise
-                    return "WAIT"
+                    return "WAIT", "Inference failed"
             else:
                 logger.error("🚫 CRITICAL: About to call VLM but frame validation failed - this should never happen!")
-                if os.getenv("POKEAGENT_OFFLINE") == "1":
+                if offline:
                     raise ValueError("Invalid frame before offline inference")
-                return "WAIT"
+                return "WAIT", "Invalid frame before inference"
             
             # Extract action(s) from structured response
             actions, reasoning = self._parse_structured_response(response, game_state)
-            
-            # Check for failed movement by comparing previous coordinates
-            if len(self.state.history) > 0:
-                prev_coords = self.state.history[-1].player_coords
-                if prev_coords and coords:
-                    # If coordinates didn't change and we attempted a movement, record it as failed
-                    if (prev_coords == coords and 
-                        isinstance(actions, list) and len(actions) > 0 and 
-                        actions[0] in ['UP', 'DOWN', 'LEFT', 'RIGHT']):
-                        self.record_failed_movement(coords, actions[0], "movement_blocked")
-                    elif (prev_coords == coords and 
-                          isinstance(actions, str) and 
-                          actions in ['UP', 'DOWN', 'LEFT', 'RIGHT']):
-                        self.record_failed_movement(coords, actions, "movement_blocked")
+            if offline:
+                return actions, reasoning  # The supervisor may discard this proposal.
 
-            # Record this step in history with reasoning
-            game_state_summary = self.create_game_state_summary(game_state)
-            action_with_reasoning = f"{actions} | Reasoning: {reasoning}" if reasoning else str(actions)
-            history_entry = HistoryEntry(
-                timestamp=datetime.now(),
-                player_coords=coords,
-                map_id=map_id,
-                context=context,
-                action_taken=action_with_reasoning,
-                game_state_summary=game_state_summary
-            )
-            self.state.history.append(history_entry)
-            
-            # Update recent actions
-            if isinstance(actions, list):
-                self.state.recent_actions.extend(actions)
-                # Increment movement memory action counter by number of actions
-                self.state.movement_memory_action_counter += len(actions)
-            else:
-                self.state.recent_actions.append(actions)
-                # Increment movement memory action counter
-                self.state.movement_memory_action_counter += 1
-            
-            # Check if we should clear movement memory
-            if (self.movement_memory_clear_interval > 0 and 
-                self.state.movement_memory_action_counter >= self.movement_memory_clear_interval):
-                logger.info(f"🧹 Movement memory clear triggered after {self.state.movement_memory_action_counter} actions")
-                # Use partial clear to keep some recent memory
-                self.clear_movement_memory(partial=True)
-            
-            # Reset stuck detection for other locations when we move
-            if coords:
-                keys_to_reset = [k for k in self.state.stuck_detection.keys() 
-                               if not k.startswith(f"{coords[0]}_{coords[1]}")]
-                for key in keys_to_reset:
-                    if self.state.stuck_detection[key] > 0:
-                        self.state.stuck_detection[key] = max(0, self.state.stuck_detection[key] - 1)
-            
-            # Update server with agent step and metrics (for agent thinking display)
-            try:
-                update_server_metrics()
-            except Exception as e:
-                logger.debug(f"Could not update server metrics: {e}")
-
-            return actions
+            # Legacy clients don't provide execution acknowledgement.
+            self._append_action_history(game_state, actions, reasoning, self.create_game_state_summary(game_state))
+            update_server_metrics()
+            return actions, reasoning
             
         except Exception as e:
             logger.error(f"Error in simple agent processing: {e}")
-            if os.getenv("POKEAGENT_OFFLINE") == "1":
+            if offline:
                 raise
-            return ["A"]  # Default safe action as list
+            return ["A"], "Legacy fallback after proposal failure"
+
+    def _append_action_history(self, before, buttons, reasoning, summary):
+        action = ", ".join(buttons)
+        self.state.history.append(HistoryEntry(
+            timestamp=datetime.now(),
+            player_coords=self.get_player_coords(before),
+            map_id=self.get_map_id(before),
+            context=self.get_game_context(before),
+            action_taken=f"{action} | Reasoning: {reasoning}" if reasoning else action,
+            game_state_summary=summary,
+        ))
+        self.state.step_counter += 1
+        self.state.recent_actions.extend(buttons)
+        self.state.movement_memory_action_counter += len(buttons)
+        if (self.movement_memory_clear_interval > 0 and
+                self.state.movement_memory_action_counter >= self.movement_memory_clear_interval):
+            self.clear_movement_memory(partial=True)
+
+    def record_action_outcome(self, before: Dict[str, Any], after: Dict[str, Any],
+                              buttons: Union[str, Sequence[str]], reasoning: Optional[str] = None) -> None:
+        """Record applied buttons once, using full pre-input and settled post-input snapshots.
+
+        Never call for a discarded proposal or unverified execution. Multi-button
+        outcomes are historical only: their effects cannot be assigned to one button.
+        """
+        applied = [button.strip() for button in buttons.split(",")] if isinstance(buttons, str) else list(buttons)
+        if not applied or any(button not in APPLIED_BUTTONS for button in applied):
+            raise ValueError("Expected applied button tokens")
+        self._append_action_history(before, applied, reasoning, "After: " + self.create_game_state_summary(after))
+
+        coords = self.get_player_coords(before)
+        map_id = self.get_map_id(before)
+        if (coords is None or map_id is None or coords != self.get_player_coords(after) or
+                map_id != self.get_map_id(after) or not self._confirmed_overworld(before) or
+                not self._confirmed_overworld(after) or not self._outcome_frame_is_clear(before) or
+                not self._outcome_frame_is_clear(after)):
+            self.state.stuck_detection.clear()
+            return
+
+        key = self._tile_key(coords, map_id)
+        self.state.stuck_detection = {key: self.state.stuck_detection.get(key, 0) + 1}
+        if len(applied) == 1 and applied[0] in MOVEMENT_DELTAS:
+            direction = applied[0]
+            status = self._movement_status(direction, before)
+            if status in {"walkable", "blocked"} and status == self._movement_status(direction, after):
+                reason = "movement_blocked" if status == "blocked" else "no_displacement"
+                self.record_failed_movement(coords, direction, reason, map_id=map_id)
     
     def _parse_actions(self, response: str, game_state: Dict[str, Any] = None) -> List[str]:
         """Parse action response from LLM into list of valid actions"""
         if not isinstance(response, str):
             raise ValueError("Action response must be text")
         response_upper = response.upper().strip()
-        valid_actions = {'A', 'B', 'START', 'SELECT', 'UP', 'DOWN', 'LEFT', 'RIGHT', 'WAIT'}
+
         # Accept only complete button tokens separated by commas/whitespace.
         # Never salvage a recognized word from malformed prose or truncate a list.
         if not re.fullmatch(r"[A-Z]+(?:(?:\s*,\s*|\s+)[A-Z]+)*", response_upper):
             raise ValueError("Malformed action list")
         actions_found = re.split(r"[\s,]+", response_upper)
-        if len(actions_found) > 10 or any(action not in valid_actions for action in actions_found):
+        if len(actions_found) > 10 or any(action not in PROPOSAL_BUTTONS for action in actions_found):
             raise ValueError("Expected 1-10 valid buttons or WAIT")
-        
-        # Validate movement sequences if we have game state
-        if game_state and len(actions_found) > 1:
-            # Check if this is a movement sequence
-            movement_actions = [a for a in actions_found if a in ['UP', 'DOWN', 'LEFT', 'RIGHT']]
-            if movement_actions:
-                # Validate the movement sequence
-                is_valid, reason = self.validate_movement_sequence(movement_actions, game_state)
-                if not is_valid:
-                    logger.warning(f"Movement sequence validation failed: {reason}")
-                    # Only take the first movement if sequence is invalid
-                    if movement_actions:
-                        actions_found = [movement_actions[0]]
-                        logger.info(f"Reduced to single movement: {actions_found[0]}")
-        
+        if game_state is None:
+            return actions_found  # Syntax-only callers keep the complete valid list.
+
+        first = actions_found[0]
+        in_overworld = self._confirmed_overworld(game_state)
+        if first in MOVEMENT_DELTAS and in_overworld:
+            valid, reason = self.validate_movement_sequence([first], game_state)
+            if not valid:
+                logger.info("Holding: %s", reason)
+                return ["WAIT"]
+        if (os.getenv("POKEAGENT_OFFLINE") == "1" or
+                (in_overworld and any(button in MOVEMENT_DELTAS for button in actions_found))):
+            # Only the first token can be grounded in this observation. Do not
+            # skip leading non-movement buttons such as A to validate a later turn.
+            return [first]
         return actions_found
     
     def _format_objectives_for_llm(self, active_objectives: List[Objective], completed_objectives: List[Objective]) -> str:
@@ -1382,9 +1328,15 @@ Context: {context} | Coords: {coords} """
             traceback.print_exc()
             return False
 
-    def record_failed_movement(self, coords: Tuple[int, int], direction: str, reason: str = "blocked"):
+    @staticmethod
+    def _tile_key(coords: Tuple[int, int], map_id: Optional[int]) -> str:
+        tile = f"{coords[0]},{coords[1]}"
+        return tile if map_id is None else f"{map_id}:{tile}"
+
+    def record_failed_movement(self, coords: Tuple[int, int], direction: str, reason: str = "blocked",
+                               *, map_id: Optional[int] = None):
         """Record a failed movement attempt for future reference"""
-        coord_key = f"{coords[0]},{coords[1]}"
+        coord_key = self._tile_key(coords, map_id)
         if coord_key not in self.state.failed_movements:
             self.state.failed_movements[coord_key] = []
         
@@ -1393,16 +1345,17 @@ Context: {context} | Coords: {coords} """
             self.state.failed_movements[coord_key].append(failed_entry)
             logger.info(f"Recorded failed movement: {coord_key} -> {direction} ({reason})")
     
-    def record_npc_interaction(self, coords: Tuple[int, int], interaction_type: str, notes: str = ""):
+    def record_npc_interaction(self, coords: Tuple[int, int], interaction_type: str, notes: str = "",
+                               *, map_id: Optional[int] = None):
         """Record an NPC interaction for future reference"""
-        coord_key = f"{coords[0]},{coords[1]}"
+        coord_key = self._tile_key(coords, map_id)
         interaction_info = f"{interaction_type}: {notes}" if notes else interaction_type
         self.state.npc_interactions[coord_key] = interaction_info
         logger.info(f"Recorded NPC interaction: {coord_key} -> {interaction_info}")
     
-    def get_movement_memory(self, coords: Tuple[int, int]) -> str:
+    def get_movement_memory(self, coords: Tuple[int, int], *, map_id: Optional[int] = None) -> str:
         """Get memory about failed movements and interactions at specific coordinates"""
-        coord_key = f"{coords[0]},{coords[1]}"
+        coord_key = self._tile_key(coords, map_id)
         memory_parts = []
         
         # Check for failed movements
@@ -1417,29 +1370,21 @@ Context: {context} | Coords: {coords} """
         
         return " | ".join(memory_parts) if memory_parts else ""
     
-    def get_area_movement_memory(self, center_coords: Tuple[int, int], radius: int = 7) -> str:
-        """Get movement memory for the area around the player"""
+    def get_area_movement_memory(self, center_coords: Tuple[int, int], radius: int = 7,
+                                 *, map_id: Optional[int] = None) -> str:
+        """Get movement memory for this map, with the current tile first."""
         cx, cy = center_coords
-        memory_lines = []
-        
-        # Check nearby coordinates for failed movements or NPC interactions
-        nearby_memories = []
-        for dx in range(-radius, radius + 1):
-            for dy in range(-radius, radius + 1):
-                if dx == 0 and dy == 0:
-                    continue  # Skip current position
-                
-                check_coords = (cx + dx, cy + dy)
-                memory = self.get_movement_memory(check_coords)
-                if memory:
-                    nearby_memories.append(f"({check_coords[0]},{check_coords[1]}): {memory}")
-        
-        if nearby_memories:
-            memory_lines.append("🧠 MOVEMENT MEMORY (nearby area):")
-            for memory in nearby_memories[:5]:  # Limit to 5 most relevant
-                memory_lines.append(f"  {memory}")
-        
-        return "\n".join(memory_lines)
+        offsets = sorted(((dx, dy) for dx in range(-radius, radius + 1) for dy in range(-radius, radius + 1)),
+                         key=lambda item: abs(item[0]) + abs(item[1]))
+        memories = []
+        for dx, dy in offsets:
+            x, y = cx + dx, cy + dy
+            memory = self.get_movement_memory((x, y), map_id=map_id)
+            if memory:
+                memories.append(f"  ({x},{y}): {memory}")
+                if len(memories) == 5:
+                    break
+        return "\n".join(["🧠 MOVEMENT MEMORY (current map):", *memories]) if memories else ""
     
     def clear_movement_memory(self, partial: bool = False):
         """
@@ -1471,95 +1416,66 @@ Context: {context} | Coords: {coords} """
         
         # Reset the action counter
         self.state.movement_memory_action_counter = 0
+
+    def _movement_status(self, direction: str, game_state: Dict[str, Any]) -> str:
+        """Classify adjacent raw tiles, not the prompt's heuristic wall symbols."""
+        from pokemon_env.enums import MetatileBehavior
+
+        grid = (game_state.get("map") or {}).get("tiles") or []
+        if not grid or self.get_player_coords(game_state) is None:
+            return "unknown"
+        dx, dy = MOVEMENT_DELTAS[direction]
+        x, y = len(grid[0]) // 2, len(grid) // 2
+
+        def tile_at(col, row):
+            if not (0 <= row < len(grid) and 0 <= col < len(grid[row])):
+                return None
+            tile = grid[row][col]
+            if not isinstance(tile, (list, tuple)) or len(tile) != 4:
+                return None
+            tile_id, behavior, collision, _ = tile
+            if type(tile_id) is not int or not 0 <= tile_id < 0x3FF or type(collision) is not int or not 0 <= collision <= 3:
+                return None
+            try:
+                return MetatileBehavior(behavior).name, collision
+            except (TypeError, ValueError):
+                return None
+
+        source, target = tile_at(x, y), tile_at(x + dx, y + dy)
+        warp_markers = ("DOOR", "WARP", "STAIRS", "LADDER", "ESCALATOR", "ENTRANCE", "HOLE")
+        if any(tile and any(marker in tile[0] for marker in warp_markers) for tile in (source, target)):
+            return "warp"
+        if source is None or target is None:
+            return "unknown"
+        behavior, collision = target
+        if behavior.startswith("JUMP_"):
+            return "walkable" if behavior == "JUMP_" + {"UP": "NORTH", "DOWN": "SOUTH", "LEFT": "WEST", "RIGHT": "EAST"}[direction] else "blocked"
+        if collision or "IMPASSABLE" in behavior or "SEALED" in behavior:
+            return "blocked"
+        return "walkable"
     
     def analyze_movement_preview(self, game_state: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Analyze the movement preview data from game state to find valid moves.
-        
-        Returns:
-            Dict with 'walkable_directions', 'blocked_directions', and 'special_tiles'
-        """
-        walkable_directions = []
-        blocked_directions = []
-        special_tiles = {}
-        
-        # Look for movement preview in the formatted state
-        formatted_state = format_state_for_llm(game_state)
-        lines = formatted_state.split('\n')
-        
-        in_movement_preview = False
-        for line in lines:
-            if 'MOVEMENT PREVIEW:' in line:
-                in_movement_preview = True
-                continue
-            
-            if in_movement_preview:
-                # Parse movement preview lines
-                # Format: "  UP   : ( 15, 10) [.] WALKABLE - Optional description"
-                if line.strip() and ':' in line:
-                    parts = line.strip().split(':')
-                    if len(parts) >= 2:
-                        direction = parts[0].strip()
-                        rest = parts[1].strip()
-                        
-                        if direction in ['UP', 'DOWN', 'LEFT', 'RIGHT']:
-                            if 'WALKABLE' in rest:
-                                walkable_directions.append(direction)
-                                # Check for special tiles (check stairs before doors to avoid mislabeling)
-                                if 'Stairs/Warp' in rest:
-                                    special_tiles[direction] = 'stairs'
-                                elif 'Door/Entrance' in rest:
-                                    special_tiles[direction] = 'door'
-                                elif 'Tall grass' in rest:
-                                    special_tiles[direction] = 'grass'
-                                elif 'Jump ledge' in rest and 'can jump' in rest:
-                                    special_tiles[direction] = 'ledge'
-                            elif 'BLOCKED' in rest:
-                                blocked_directions.append(direction)
-                elif not line.strip():
-                    # Empty line typically ends the movement preview section
-                    in_movement_preview = False
-        
+        """Report policy classifications from the raw adjacent tiles."""
+        statuses = {direction: self._movement_status(direction, game_state) for direction in MOVEMENT_DELTAS}
         return {
-            'walkable_directions': walkable_directions,
-            'blocked_directions': blocked_directions,
-            'special_tiles': special_tiles
+            "walkable_directions": [direction for direction, status in statuses.items() if status == "walkable"],
+            "blocked_directions": [direction for direction, status in statuses.items() if status == "blocked"],
+            "unknown_directions": [direction for direction, status in statuses.items() if status == "unknown"],
+            "special_tiles": {direction: status for direction, status in statuses.items() if status == "warp"},
         }
     
     def validate_movement_sequence(self, movements: List[str], game_state: Dict[str, Any]) -> Tuple[bool, str]:
-        """
-        Validate if a sequence of movements is valid based on current state.
-        
-        Args:
-            movements: List of movement directions
-            game_state: Current game state
-            
-        Returns:
-            Tuple of (is_valid, reason)
-        """
+        """Only veto an explicitly blocked first movement in a confirmed overworld."""
         if not movements:
             return True, "No movements to validate"
-        
-        # Analyze current movement options
-        movement_info = self.analyze_movement_preview(game_state)
-        walkable = movement_info['walkable_directions']
-        blocked = movement_info['blocked_directions']
-        
-        # Check first movement
+        if not self._confirmed_overworld(game_state):
+            return True, "Not a confirmed overworld movement"
         first_move = movements[0].upper()
-        if first_move in blocked:
+        if first_move in MOVEMENT_DELTAS and self._movement_status(first_move, game_state) == "blocked":
             return False, f"First movement {first_move} is BLOCKED"
-        
-        if first_move not in walkable and first_move in ['UP', 'DOWN', 'LEFT', 'RIGHT']:
-            return False, f"First movement {first_move} is not confirmed WALKABLE"
-        
-        # For multiple movements, only allow if we're very confident
         if len(movements) > 1:
-            # We can't predict beyond the first move accurately
-            # So we should discourage chaining unless explicitly safe
             return False, "Cannot validate multi-step movements - use single steps instead"
-        
-        return True, "Movement validated"
+        return True, "No explicit block; observe again after one input"
 
     def get_history_stats(self) -> Dict[str, int]:
         """Get current history tracking statistics"""

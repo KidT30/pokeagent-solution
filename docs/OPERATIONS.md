@@ -36,11 +36,11 @@ Automatic saves occur every five completed decisions and on save/stop. Save requ
 
 To back up a game, pause, request a save, wait for completion and stop cleanly. Copy the complete `.local-runtime/<run>/` directory, including `CURRENT` and its selected `saves/<generation>/` contents, into your own private backup. A source-only GitHub checkout contains none of those files and cannot restore a playthrough by itself.
 
-Do not replace an existing run while its controller is active. Do not mix a generation's state file with another generation's maps, milestones or agent history. Resume validates the raw state's SHA-256, not every sidecar or pickle; sidecar errors can be logged without invalidating the raw save. No automatic fallback to an older generation is provided.
+Do not replace an existing run while its controller is active. Do not mix a generation's state file with another generation's maps, milestones or agent history. New generations validate the raw state and declared sidecars on resume. Older generations may lack sidecars; missing data is not filled from a different generation. No automatic fallback to an older generation is provided.
 
 Ctrl+C requests a clean stop. A bounded in-flight inference may finish before the loop can save; its pending action is discarded after pause/stop. `--max-seconds` is checked between cycles, not a hard model-load/inference kill deadline. A hard kill cannot guarantee a final checkpoint. Stopping the project does **not** stop an independently managed Ollama service or promise that Ollama has unloaded its resident model.
 
-**A nonzero final exit does not necessarily mean checkpoint failure.** The supervisor returns code 1 if it retains an agent error, including a prior stall, even when the subsequent final save and process cleanup succeed. Read the newest log attempt and checkpoint evidence.
+**A nonzero final exit does not necessarily mean checkpoint failure.** The supervisor returns code 1 for a failed shutdown save or a retained agent error (including a prior stall). `stop` only acknowledges the request; check `session-result.json`, the newest log and `CURRENT` for its outcome.
 
 ## Important paths
 

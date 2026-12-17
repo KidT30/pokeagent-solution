@@ -22,6 +22,14 @@ from utils.state_formatter import save_persistent_world_map, load_persistent_wor
 
 logger = logging.getLogger(__name__)
 
+_ROM_STORY_MILESTONES = {
+    "RECEIVED_POKEDEX", "TEAM_AQUA_GRUNT_DEFEATED", "DAD_FIRST_MEETING",
+    "GYM_EXPLANATION", "STONE_BADGE", "ROXANNE_DEFEATED",
+}
+_INDEPENDENT_MILESTONES = _ROM_STORY_MILESTONES | {
+    "FIRST_GYM_COMPLETE", "ROUTE_102", "ROUTE_104_SOUTH", "ROUTE_104_NORTH",
+}
+
 # some acknowledgement to https://github.com/dvruette/pygba
 
 class MilestoneTracker:
@@ -45,36 +53,39 @@ class MilestoneTracker:
     def load_from_file(self):
         """Load milestone progress from file"""
         try:
-            if os.path.exists(self.filename):
-                with open(self.filename, 'r') as f:
-                    data = json.load(f)
-                    self.milestones = data.get('milestones', {})
-                
-                # Determine the latest completed milestone based on timestamps
-                latest_timestamp = 0
-                latest_milestone_id = None
-                for milestone_id, milestone_data in self.milestones.items():
-                    if milestone_data.get('completed', False):
-                        timestamp = milestone_data.get('timestamp', 0)
-                        if timestamp > latest_timestamp:
-                            latest_timestamp = timestamp
-                            latest_milestone_id = milestone_id
-                
-                # Set the latest milestone if we found one
-                if latest_milestone_id:
-                    self.latest_milestone = latest_milestone_id
-                    self.latest_split_time = self.milestones[latest_milestone_id].get('split_formatted', '00:00:00')
-                    logger.info(f"Latest milestone from file: {latest_milestone_id}")
-                
-                logger.info(f"Loaded {len(self.milestones)} milestone records from {self.filename}")
-            else:
-                logger.info(f"No existing milestone file found, starting fresh")
-                self.milestones = {}
+            with open(self.filename, 'r') as f:
+                self._replace_milestones(json.load(f).get('milestones', {}))
+            logger.info(f"Loaded {len(self.milestones)} milestone records from {self.filename}")
+        except FileNotFoundError:
+            self._replace_milestones({})
         except Exception as e:
             logger.warning(f"Error loading milestones from file: {e}")
-            self.milestones = {}
+            self._replace_milestones({})
     
-    def save_to_file(self):
+    def _replace_milestones(self, milestones):
+        self.milestones = milestones
+        self.latest_milestone = max(
+            (key for key, record in milestones.items() if record.get("completed")),
+            key=lambda key: milestones[key].get("timestamp") or 0,
+            default=None,
+        )
+        self.latest_split_time = milestones.get(self.latest_milestone, {}).get(
+            "split_formatted", "00:00:00",
+        )
+
+    def restore_checkpoint(self, filename):
+        """Load only the selected sidecar; no sidecar means an empty history."""
+        milestones = {}
+        if filename is not None:
+            try:
+                with filename.open('r') as f:
+                    milestones = json.load(f)["milestones"]
+            except FileNotFoundError:
+                pass
+        self._replace_milestones(milestones)
+        self.loaded_state_milestones_file = filename
+
+    def save_to_file(self, filename=None, *, strict: bool = False):
         """Save milestone progress to file"""
         try:
             data = {
@@ -82,11 +93,14 @@ class MilestoneTracker:
                 'last_updated': time.time(),
                 'version': '1.0'
             }
-            with open(self.filename, 'w') as f:
+            target = self.filename if filename is None else filename
+            with open(target, 'w') as f:
                 json.dump(data, f, indent=2)
-            logger.debug(f"Saved milestone progress to {self.filename}")
+            logger.debug(f"Saved milestone progress to {target}")
         except Exception as e:
             logger.warning(f"Error saving milestones to file: {e}")
+            if strict:
+                raise
     
     def mark_completed(self, milestone_id: str, timestamp: float = None):
         """Mark a milestone as completed and log split time"""
@@ -287,38 +301,15 @@ class MilestoneTracker:
             logger.info(f"Loading milestones from default file: {self.filename}")
             self.load_from_file()
     
-    def save_milestones_for_state(self, state_filename: str = None):
+    def save_milestones_for_state(self, state_filename: Optional[str] = None, *, strict: bool = False):
         """Save milestones to file, optionally with a specific state filename"""
         if state_filename:
-            # If a state filename is provided, save milestones to a corresponding file
-            # Get the directory and base name of the state file
-            state_dir = os.path.dirname(state_filename)
-            base_name = os.path.splitext(os.path.basename(state_filename))[0]
-            milestone_filename = os.path.join(state_dir, f"{base_name}_milestones.json")
-            
-            original_filename = self.filename
-            self.filename = milestone_filename
-            logger.info(f"Saving {len(self.milestones)} milestones to state-specific file: {milestone_filename}")
-            
-            try:
-                self.save_to_file()
-                logger.info(f"Successfully saved milestones to {milestone_filename}")
-            except Exception as e:
-                logger.error(f"Error saving milestone file {milestone_filename}: {e}")
-                # Fall back to default milestone file
-                self.filename = original_filename
-                self.save_to_file()
-                return original_filename
-            finally:
-                # Restore original filename
-                self.filename = original_filename
-            
-            return milestone_filename
-        else:
-            # Save to default milestone file
-            logger.info(f"Saving {len(self.milestones)} milestones to default file: {self.filename}")
-            self.save_to_file()
-            return self.filename
+            path = Path(state_filename)
+            milestone_filename = path.with_name(f"{path.stem}_milestones.json")
+            self.save_to_file(milestone_filename, strict=strict)
+            return str(milestone_filename)
+        self.save_to_file(strict=strict)
+        return self.filename
 
 
 class EmeraldEmulator:
@@ -589,16 +580,14 @@ class EmeraldEmulator:
                 raise RuntimeError("Core did not produce nonempty state data")
             
             if path:
+                milestone_filename = self.milestone_tracker.save_milestones_for_state(
+                    path, strict=os.environ.get("POKEAGENT_OFFLINE") == "1",
+                )
+                logger.info(f"Milestones saved to {milestone_filename}")
+                self._save_persistent_grids_for_state(path)
                 with open(path, 'wb') as f:
                     f.write(data)
                 logger.info(f"State saved to {path}")
-                
-                # Save corresponding milestones for this state
-                milestone_filename = self.milestone_tracker.save_milestones_for_state(path)
-                logger.info(f"Milestones saved to {milestone_filename}")
-                
-                # Save the persistent location grids (contains all map data)
-                self._save_persistent_grids_for_state(path)
             
             return data
         except Exception as e:
@@ -663,8 +652,11 @@ class EmeraldEmulator:
                 if self.memory_reader:
                     self.memory_reader._current_state_file = path
                 
-                # Load corresponding milestones for this state
-                if path:
+                if os.environ.get("POKEAGENT_OFFLINE") == "1":
+                    # A core-only in-memory load can have no metadata tracker.
+                    if path or getattr(self, "milestone_tracker", None) is not None:
+                        self._restore_checkpoint_metadata(path)
+                elif path:
             # print( Loading state from path: {path}")
                     # Copy state files to cache first
                     self._copy_state_files_to_cache(path)
@@ -689,8 +681,29 @@ class EmeraldEmulator:
             if os.environ.get("POKEAGENT_OFFLINE") == "1":
                 raise
 
+    def _restore_checkpoint_metadata(self, filename):
+        path = Path(filename) if filename else None
+        milestone_file = path.with_name(f"{path.stem}_milestones.json") if path else None
+        map_file = path.with_name(f"{path.stem}_map_stitcher.json") if path else None
+        self.milestone_tracker.restore_checkpoint(milestone_file)
+        if self.milestone_tracker.milestones:
+            self._discard_unsupported_story_milestones(self._read_story_evidence())
+        self.milestone_tracker.save_to_file(strict=True)
+        if self.memory_reader:
+            self.memory_reader.restore_map_stitcher_for_state(map_file)
+        self._last_milestone_update = 0
+
     def _save_persistent_grids_for_state(self, state_filename: str):
         """Save persistent location grids for a specific state file"""
+        if os.environ.get("POKEAGENT_OFFLINE") == "1":
+            path = Path(state_filename)
+            target = path.with_name(f"{path.stem}_map_stitcher.json")
+            if self.memory_reader is None:
+                from utils.map_stitcher import MapStitcher
+                MapStitcher(load_existing=False).save_to_file(target, strict=True)
+            else:
+                self.memory_reader.save_map_stitcher_for_state(target, strict=True)
+            return
         try:
             # Get the directory and base name of the state file
             state_dir = os.path.dirname(state_filename)
@@ -1117,12 +1130,29 @@ class EmeraldEmulator:
         except Exception as e:
             return {"error": f"Failed to run memory tests: {e}"}
     
+    def _read_story_evidence(self) -> set[str]:
+        return self.memory_reader.read_story_evidence() if self.memory_reader else set()
+
+    def _discard_unsupported_story_milestones(self, evidence: set[str]) -> bool:
+        # Older milestone sidecars used location/visit approximations. Revalidate only
+        # their affected records against this raw state, without rewriting the sidecar.
+        unsupported = _ROM_STORY_MILESTONES - evidence
+        if "STONE_BADGE" not in evidence:
+            unsupported.add("FIRST_GYM_COMPLETE")
+        tracker = self.milestone_tracker
+        if unsupported.intersection(tracker.milestones):
+            tracker._replace_milestones({
+                key: value for key, value in tracker.milestones.items() if key not in unsupported
+            })
+            return True
+        return False
+
     def check_and_update_milestones(self, game_state: Dict[str, Any]):
         """Check current game state and update milestones"""
         try:
-            # Debug: Show current state
-            location = game_state.get("player", {}).get("location", "Unknown")
-            # print(f"🔍 Checking milestones for location: {location}")
+            evidence = self._read_story_evidence()
+            if self._discard_unsupported_story_milestones(evidence):
+                self.milestone_tracker.save_to_file()
             # Only check milestones that aren't already completed
             milestones_to_check = [
                 # Phase 1: Game Initialization
@@ -1146,12 +1176,12 @@ class EmeraldEmulator:
                 "ROUTE_104_NORTH", "RUSTBORO_CITY",
 
                 # Phase 7: First Gym Challenge
-                "RUSTBORO_GYM_ENTERED", "ROXANNE_DEFEATED", "FIRST_GYM_COMPLETE"
+                "RUSTBORO_GYM_ENTERED", "STONE_BADGE", "ROXANNE_DEFEATED", "FIRST_GYM_COMPLETE"
             ]
             
             for milestone_id in milestones_to_check:
                 if not self.milestone_tracker.is_completed(milestone_id):
-                    if self._check_milestone_condition(milestone_id, game_state):
+                    if self._check_milestone_condition(milestone_id, game_state, evidence=evidence):
                         # Check if previous milestone in order is completed before marking this one
                         if self._can_complete_milestone(milestone_id, milestones_to_check):
                             print(f"🎯 Milestone detected: {milestone_id}")
@@ -1162,8 +1192,9 @@ class EmeraldEmulator:
     def _can_complete_milestone(self, milestone_id: str, milestone_order: List[str]) -> bool:
         """Check if previous milestone in order is completed before allowing this one to complete"""
         try:
-            # Special case: GAME_RUNNING is always allowed (it's the first milestone)
-            if milestone_id == "GAME_RUNNING":
+            # ROM evidence is sufficient without old split history. Conversely,
+            # observing a route must not be blocked by an unreadable story flag.
+            if milestone_id == "GAME_RUNNING" or milestone_id in _INDEPENDENT_MILESTONES:
                 return True
 
             # Find the index of the current milestone
@@ -1189,9 +1220,22 @@ class EmeraldEmulator:
             logger.warning(f"Error checking milestone order for {milestone_id}: {e}")
             return True  # On error, allow completion
 
-    def _check_milestone_condition(self, milestone_id: str, game_state: Dict[str, Any]) -> bool:
+    def _check_milestone_condition(self, milestone_id: str, game_state: Dict[str, Any],
+                                   *, evidence: Optional[set[str]] = None) -> bool:
         """Check if a specific milestone condition is met based on current game state"""
         try:
+            if milestone_id in _ROM_STORY_MILESTONES or milestone_id == "FIRST_GYM_COMPLETE":
+                if evidence is None:
+                    evidence = self._read_story_evidence()
+                if milestone_id != "FIRST_GYM_COMPLETE":
+                    return milestone_id in evidence
+                # The badge persists when exiting Roxanne's gym. An unknown
+                # location is not evidence that the player is outside the gym.
+                location = str(game_state.get("player", {}).get("location") or "").upper().replace("_", " ")
+                return ("STONE_BADGE" in evidence and location not in {
+                    "", "UNKNOWN", "RUSTBORO CITY GYM", "RUSTBORO GYM",
+                } and not location.startswith("MAP "))
+
             # Test milestones (should always work)
             if milestone_id == "GAME_RUNNING":
                 return True  # If we can execute this, game is running
@@ -1252,14 +1296,6 @@ class EmeraldEmulator:
 
                 
             # Badge milestones - check badge count/list
-            elif milestone_id == "STONE_BADGE":
-                if game_state:
-                    badges = game_state.get("game", {}).get("badges", [])
-                    if isinstance(badges, list):
-                        return len(badges) >= 1 or any("Stone" in str(b) for b in badges)
-                    elif isinstance(badges, int):
-                        return badges >= 1
-                return False
             elif milestone_id == "KNUCKLE_BADGE":
                 if game_state:
                     badges = game_state.get("game", {}).get("badges", [])
@@ -1368,19 +1404,9 @@ class EmeraldEmulator:
             #                 (self.milestone_tracker.is_completed("ROUTE_103") and
             #                  self.milestone_tracker.is_completed("STARTER_CHOSEN")))
             #     return False
-            elif milestone_id == "RECEIVED_POKEDEX":
-                if game_state:
-                    # Check if we're in Birch's lab AND have completed Route 103
-                    location = game_state.get("player", {}).get("location", "")
-                    return (self.milestone_tracker.is_completed("ROUTE_103") and 
-                            "LITTLEROOT TOWN PROFESSOR BIRCHS LAB" in str(location).upper())
-                return False
             ## Phase 5: Route 102 & Petalburg
             elif milestone_id == "ROUTE_102":
                 if game_state:
-                    # Only count Route 102 if we've received Pokedex
-                    if not self.milestone_tracker.is_completed("RECEIVED_POKEDEX"):
-                        return False
                     location = game_state.get("player", {}).get("location", "")
                     return "ROUTE_102" in str(location).upper() or "ROUTE 102" in str(location).upper()
                 return False
@@ -1394,24 +1420,7 @@ class EmeraldEmulator:
                     location = game_state.get("player", {}).get("location", "")
                     return "PETALBURG" in str(location).upper()
                 return False
-            elif milestone_id == "DAD_FIRST_MEETING":
-                # Meeting Dad happens in Petalburg Gym
-                if game_state:
-                    # Must have visited Petalburg City first
-                    if not self.milestone_tracker.is_completed("PETALBURG_CITY"):
-                        return False
-                    location = game_state.get("player", {}).get("location", "")
-                    return "PETALBURG CITY GYM" in str(location).upper() or "PETALBURG_CITY_GYM" in str(location).upper()
-                return False
-            elif milestone_id == "GYM_EXPLANATION":
-                # Gym explanation happens after meeting Dad in the gym
-                if game_state:
-                    # Must have met Dad and still be in gym
-                    if not self.milestone_tracker.is_completed("DAD_FIRST_MEETING"):
-                        return False
-                    location = game_state.get("player", {}).get("location", "")
-                    return "PETALBURG CITY GYM" in str(location).upper() or "PETALBURG_CITY_GYM" in str(location).upper()
-                return False
+
                 
             # Phase 6: Pre-Gym Preparation milestones
             elif milestone_id == "ROUTE_104_SOUTH":
@@ -1438,27 +1447,7 @@ class EmeraldEmulator:
                             "PETALBURG_WOODS" in location_upper or
                             "PETALBURG WOODS" in location_upper)
                 return False
-            elif milestone_id == "TEAM_AQUA_GRUNT_DEFEATED":
-                # Team Aqua grunt defeated at specific location in Petalburg Woods
-                if game_state:
-                    # Must have visited Petalburg Woods
-                    if not self.milestone_tracker.is_completed("PETALBURG_WOODS"):
-                        return False
-                    location = game_state.get("player", {}).get("location", "")
-                    location_upper = str(location).upper()
-                    # Check if in Petalburg Woods (Map_18_0B) and at specific coordinates
-                    is_in_petalburg = ("MAP_18_0B" in location_upper or
-                                      "PETALBURG_WOODS" in location_upper or
-                                      "PETALBURG WOODS" in location_upper)
-                    if is_in_petalburg:
-                        # Check for coords (26,23) or (27,23)
-                        pos = game_state.get("player", {}).get("pos", [])
-                        if len(pos) >= 2:
-                            x, y = pos[0], pos[1]
-                            if y == 23 and x in [26, 27]:
-                                return True
-                    return self.milestone_tracker.is_completed("PETALBURG_WOODS")
-                return False
+
             elif milestone_id == "DEVON_GOODS_OBTAINED":
                 # Assume Devon Goods obtained after defeating Team Aqua grunt
                 if game_state:
@@ -1467,14 +1456,13 @@ class EmeraldEmulator:
                 
             # Phase 8: Rustboro City Approach milestones
             elif milestone_id == "ROUTE_104_NORTH":
-                if game_state:
-                    # Only count if we've been through Petalburg Woods
-                    if not self.milestone_tracker.is_completed("PETALBURG_WOODS"):
-                        return False
-                    location = game_state.get("player", {}).get("location", "")
-                    return (("ROUTE_104" in str(location).upper() or "ROUTE 104" in str(location).upper()) and
-                            self.milestone_tracker.is_completed("TEAM_AQUA_GRUNT_DEFEATED"))
-                return False
+                # data/maps/Route104/map.json: the north woods exits are at y=30;
+                # the south exits are at y=38/42. Only count observed northern tiles.
+                player = game_state.get("player", {})
+                location = str(player.get("location", "")).upper().replace("_", " ")
+                pos = player.get("position") or {}
+                y = pos.get("y") if isinstance(pos, dict) else None
+                return location == "ROUTE 104" and type(y) is int and 0 <= y <= 30
             elif milestone_id == "DEVON_CORP_VISITED":
                 if game_state:
                     location = game_state.get("player", {}).get("location", "")
@@ -1518,27 +1506,12 @@ class EmeraldEmulator:
                 return False
                 
             # Phase 10: First Gym Victory milestones
-            elif milestone_id == "ROXANNE_DEFEATED":
-                # Roxanne defeated when Stone Badge is obtained
-                if game_state:
-                    # Must have Stone Badge
-                    return self.milestone_tracker.is_completed("STONE_BADGE")
-                return False
             elif milestone_id == "TM_ROCK_TOMB_RECEIVED":
                 # Assume TM received after defeating Roxanne
                 if game_state:
                     return self.milestone_tracker.is_completed("ROXANNE_DEFEATED")
                 return False
-            elif milestone_id == "FIRST_GYM_COMPLETE":
-                # Complete after getting Stone Badge and exiting gym
-                if game_state:
-                    # Must have Stone Badge and not be in gym
-                    if not self.milestone_tracker.is_completed("STONE_BADGE"):
-                        return False
-                    location = game_state.get("player", {}).get("location", "")
-                    # Not in any gym
-                    return "GYM" not in str(location).upper()
-                return False
+
                 
             return False
             

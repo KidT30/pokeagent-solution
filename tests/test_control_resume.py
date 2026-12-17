@@ -2,6 +2,7 @@
 from collections import deque
 from pathlib import Path
 import sys
+import threading
 from typing import Any
 import unittest
 ROOT=Path(__file__).resolve().parents[1]
@@ -12,6 +13,8 @@ from local_tools.supervisor import Controller
 class ResumeContract(unittest.TestCase):
     def test_explicit_resume_clears_stall_window_without_resetting_game(self):
         c: Any=Controller.__new__(Controller)
+        c.control_lock=threading.RLock()
+        c.control_epoch=0
         c.positions=deque(['stalled']*30,maxlen=30)
         c.error='Stall: old history'
         c.mode='paused'

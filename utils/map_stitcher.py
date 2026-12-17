@@ -73,7 +73,7 @@ class MapArea:
 class MapStitcher:
     """Main class for managing map stitching and connections"""
     
-    def __init__(self, save_file: str = None):
+    def __init__(self, save_file: Optional[str] = None, *, load_existing: bool = True):
         # Setup cache directory
         self.cache_dir = ".pokeagent_cache"
         os.makedirs(self.cache_dir, exist_ok=True)
@@ -89,7 +89,8 @@ class MapStitcher:
         self.last_position: Optional[Tuple[int, int]] = None
         
         # Load existing data
-        self.load_from_file()
+        if load_existing:
+            self.load_from_file()
     
     def _merge_map_tiles(self, area: MapArea, new_tiles: List[List[Tuple]], player_pos: Tuple[int, int]):
         """Merge new tiles into existing map data, building up complete map over time.
@@ -799,8 +800,9 @@ class MapStitcher:
                 all_grids[area.location_name] = self.get_location_grid(area.location_name, simplified)
         return all_grids
     
-    def save_to_file(self):
+    def save_to_file(self, filename=None, *, strict: bool = False):
         """Save stitching data to JSON file"""
+        target = self.save_file if filename is None else Path(filename)
         try:
             data = {
                 "map_areas": {},
@@ -839,27 +841,30 @@ class MapStitcher:
             data["location_connections"] = self.get_location_connections()
             logger.debug(f"Saved {len(data['location_connections'])} location connections from {len(self.warp_connections)} warp connections")
             
-            with open(self.save_file, 'w') as f:
+            with target.open('w') as f:
                 # Save in minified format to reduce file size
                 json.dump(data, f, separators=(',', ':'))
 
-            logger.debug(f"Saved map stitching data to {self.save_file}")
+            logger.debug(f"Saved map stitching data to {target}")
 
         except Exception as e:
             logger.error(f"Failed to save map stitching data: {e}")
+            if strict:
+                raise
     
-    def load_from_file(self):
+    def load_from_file(self, filename=None, *, strict: bool = False):
         """Load stitching data from JSON file"""
-        if not self.save_file.exists():
+        source = self.save_file if filename is None else Path(filename)
+        if not source.exists():
             return
         
-        # Check if file is empty
-        if self.save_file.stat().st_size == 0:
-            logger.debug(f"Map stitcher file {self.save_file} is empty, starting fresh")
+        # A legacy runtime cache may be empty; a present checkpoint sidecar must be readable.
+        if not strict and source.stat().st_size == 0:
+            logger.debug(f"Map stitcher file {source} is empty, starting fresh")
             return
             
         try:
-            with open(self.save_file, 'r') as f:
+            with source.open('r') as f:
                 data = json.load(f)
             
             # Add loaded data to existing map areas (accumulate knowledge)
@@ -1055,12 +1060,14 @@ class MapStitcher:
             logger.info(f"Loaded {len(self.map_areas)} areas and {len(self.warp_connections)} connections")
             
             # Try to resolve any "Unknown" location names
-            if self.resolve_unknown_location_names():
+            if self.resolve_unknown_location_names() and filename is None:
                 # Save the updated names
                 self.save_to_file()
             
         except Exception as e:
             logger.error(f"Failed to load map stitching data: {e}")
+            if strict:
+                raise
     
     def get_stats(self) -> Dict[str, Any]:
         """Get statistics about the stitched world map"""

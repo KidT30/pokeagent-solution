@@ -16,6 +16,7 @@ import signal
 import sys
 import threading
 import time
+from copy import deepcopy
 
 # Third-party imports
 import cv2
@@ -27,7 +28,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from PIL import Image
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 from typing import Literal
 from pydantic import Field
 from urllib.parse import quote_plus
@@ -38,6 +39,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # Local application imports
 from pokemon_env.emulator import EmeraldEmulator
 from utils.anticheat import AntiCheatTracker
+from utils.control_scene import scene_identity
 from utils.milestone_manager import MilestoneManager
 from utils.knowledge_base import KnowledgeBase
 
@@ -83,6 +85,8 @@ action_queue = []  # Queue for multi-action sequences
 current_action = None  # Current action being held
 action_frames_remaining = 0  # Frames left to hold current action
 release_frames_remaining = 0  # Frames left to wait after release
+active_action_id = None  # Tracked action remains active until its release frames finish
+last_action_result = None
 
 ### IMPORTANT: DO NOT REDUCE THESE OR BUTTONS MAY NOT WORK! ###
 ACTION_HOLD_FRAMES = 12   # Hold each action for 12 frames 
@@ -289,6 +293,17 @@ knowledge_base = KnowledgeBase()
 # Models for API requests and responses
 class ActionRequest(BaseModel):
     buttons: list[Literal["A", "B", "START", "SELECT", "UP", "DOWN", "LEFT", "RIGHT", "L", "R", "WAIT"]] = Field(..., max_length=10)
+    expected_scene: dict | None = None
+    action_id: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def validate_condition(self):
+        if self.model_fields_set & {"expected_scene", "action_id"}:
+            if self.expected_scene is None or self.action_id is None or len(self.buttons) != 1:
+                raise ValueError("Conditional actions require expected_scene, action_id and exactly one button")
+            if self.expected_scene != scene_identity({"control_scene": self.expected_scene}):
+                raise ValueError("expected_scene must be a canonical control_scene")
+        return self
 
 class CodeExecutionRequest(BaseModel):
     code: str  # Python code containing a run(state) function
@@ -309,6 +324,7 @@ class ComprehensiveStateResponse(BaseModel):
     player: dict
     game: dict
     map: dict
+    control_scene: dict
     milestones: dict = {}
     location_connections: dict = {}  # Add location connections for portal display
     step_number: int
@@ -631,9 +647,84 @@ def reset_game():
         step_count = 0
     print("Game and milestone reset complete")
 
+def _read_control_scene(emulator):
+    """Read the current mode, map and tile while the caller owns memory_lock."""
+    reader = getattr(emulator, "memory_reader", None)
+    if reader is None:
+        return scene_identity({})
+    try:
+        addr = reader.addresses
+        bank = reader._read_u8(addr.MAP_BANK)
+        number = reader._read_u8(addr.MAP_NUMBER)
+        # read_coordinates() returns (0, 0) on a failed read, which is also
+        # a real tile. Read the save block directly and require an EWRAM pointer.
+        save_block = reader._read_u32(addr.SAVESTATE_OBJECT_POINTER)
+        position = None
+        if 0x02000000 <= save_block <= 0x0203FFFC:
+            position = {
+                "x": reader._read_u16(save_block + addr.SAVESTATE_PLAYER_X_OFFSET),
+                "y": reader._read_u16(save_block + addr.SAVESTATE_PLAYER_Y_OFFSET),
+            }
+        mode = "battle" if reader.is_in_battle() else reader.get_game_state()
+        if mode in ("overworld", "dialog"):
+            # get_game_state consults an observation cache for dialogue. Re-read
+            # live RAM, not the last full-state read or the cached FPS flag.
+            mode = "dialog" if reader.is_in_dialog(for_control=True) else "overworld"
+        return scene_identity({
+            "game": {"game_state": mode},
+            "map": {"map_bank": bank, "map_number": number},
+            "player": {"position": position},
+        })
+    except Exception:
+        logger.exception("Could not read the control scene")
+        return scene_identity({})
+
+
+def _run_queued_frame():
+    """Issue one frame and update queue counters under memory_lock."""
+    global current_action, action_frames_remaining, release_frames_remaining
+    global active_action_id, last_action_result, step_count
+
+    started_button = None
+    if release_frames_remaining:
+        step_environment([])
+        release_frames_remaining -= 1
+    else:
+        if current_action is None and action_queue:
+            queued = action_queue.pop(0)
+            if isinstance(queued, ActionRequest):
+                scene = _read_control_scene(env)
+                observed = (scene["mode"] is not None and scene["map_id"] is not None and
+                            (scene["position"] is not None or scene["mode"] == "title"))
+                if not observed or scene != queued.expected_scene:
+                    last_action_result = {"action_id": queued.action_id, "status": "stale"}
+                else:
+                    current_action = queued.buttons[0]
+                    active_action_id = queued.action_id
+                    started_button = current_action
+            else:
+                current_action = queued
+            if current_action is not None:
+                action_frames_remaining = ACTION_HOLD_FRAMES
+
+        step_environment([current_action] if current_action is not None else [])
+        if action_frames_remaining:
+            action_frames_remaining -= 1
+            if action_frames_remaining == 0:
+                current_action = None
+                release_frames_remaining = ACTION_RELEASE_DELAY
+                with step_lock:
+                    step_count += 1
+
+    if active_action_id is not None and current_action is None and not release_frames_remaining:
+        last_action_result = {"action_id": active_action_id, "status": "applied"}
+        active_action_id = None
+    return started_button
+
+
 def game_loop(manual_mode=False):
     """Main game loop - runs in main thread, always headless"""
-    global running, step_count
+    global running
     
     print("Starting headless game loop...")
     
@@ -644,54 +735,21 @@ def game_loop(manual_mode=False):
             break
             
         # Queue state and its final frame must be atomic with save/load.
+        started_button = None
         with memory_lock:
-            # In server mode, handle action queue with proper button hold timing
-            action_completed = False
-            if not manual_mode:
-                global current_action, action_frames_remaining, release_frames_remaining
-            
-                if current_action and action_frames_remaining > 0:
-                    # Continue holding the current action
-                    actions_pressed = [current_action]
-                    action_frames_remaining -= 1
-                    if action_frames_remaining == 0:
-                        # Action finished, start release delay
-                        current_action = None
-                        release_frames_remaining = ACTION_RELEASE_DELAY
-                        action_completed = True  # Mark action as completed
-                        print(f"✅ Action completed: step_count will increment")
-                elif release_frames_remaining > 0:
-                    # Release delay (no button pressed)
-                    actions_pressed = []
-                    release_frames_remaining -= 1
-                elif action_queue:
-                    # Start a new action from the queue
-                    current_action = action_queue.pop(0)
-                    action_frames_remaining = ACTION_HOLD_FRAMES
-                    actions_pressed = [current_action]
-                    queue_len = len(action_queue)
-                    # Get current FPS for estimation
-                    current_fps_for_calc = env.get_current_fps(fps) if env else fps
-                    estimated_time = queue_len * (ACTION_HOLD_FRAMES + ACTION_RELEASE_DELAY) / current_fps_for_calc
-                    print(f"🎮 Server processing action: {current_action}, Queue remaining: {queue_len} actions (~{estimated_time:.1f}s)")
-                else:
-                    # No action to process
-                    actions_pressed = []
-            
-            # Step environment
-            step_environment(actions_pressed)
+            if manual_mode:
+                step_environment(actions_pressed)
+            else:
+                started_button = _run_queued_frame()
+        if started_button is not None:
+            _record_action_metrics([started_button])
+            _log_action_submission(started_button, manual_mode=False)
         
         # Milestones are now updated in background thread
         
         # Server runs headless - no display update needed
         update_display(manual_mode)
-        
-        # Only increment step count when an action is completed
-        if action_completed:
-            with step_lock:
-                step_count += 1
-                print(f"📈 Step count incremented to: {step_count}")
-        
+
         # Performance monitoring - log actual FPS every 5 seconds
         global last_fps_log, frame_count_since_log
         frame_count_since_log += 1
@@ -854,135 +912,93 @@ async def get_latest_frame():
         logger.warning(f"Frame endpoint: Error encoding frame: {e}")
         return {"frame": ""}
 
+def _record_action_metrics(buttons):
+    with step_lock:
+        now = time.time()
+        recent_button_presses.extend({"button": button, "timestamp": now} for button in buttons)
+        del recent_button_presses[:-50]
+        latest_metrics["total_actions"] = latest_metrics.get("total_actions", 0) + len(buttons)
+        try:
+            from utils.llm_logger import get_llm_logger
+            llm_logger = get_llm_logger()
+            if llm_logger:
+                llm_logger.cumulative_metrics["total_actions"] = latest_metrics["total_actions"]
+                for key in ("total_tokens", "prompt_tokens", "completion_tokens", "total_cost", "total_llm_calls", "total_run_time"):
+                    if key in llm_logger.cumulative_metrics:
+                        latest_metrics[key] = llm_logger.cumulative_metrics[key]
+        except Exception as e:
+            logger.debug(f"Failed to sync metrics with LLM logger: {e}")
+
+
+def _log_action_submission(button, *, manual_mode):
+    global step_counter, last_action_time
+
+    emulator, tracker = env, anticheat_tracker
+    if emulator is None or tracker is None:
+        return
+    try:
+        import hashlib
+
+        with memory_lock:
+            # Submission metrics come from RAM, not OCR. A tracked action
+            # reaches this code only after issuing its first frame.
+            reader = emulator.memory_reader
+            game_state = reader.get_comprehensive_state() if reader else emulator.get_comprehensive_state()
+            latest_milestone = "NONE"
+            if emulator.milestone_tracker:
+                try:
+                    emulator.check_and_update_milestones(game_state)
+                except Exception as e:
+                    logger.debug(f"Error during immediate milestone check: {e}")
+                latest_milestone, _, _ = emulator.milestone_tracker.get_latest_milestone_info()
+
+        state_hash = hashlib.md5(str(game_state).encode()).hexdigest()[:8]
+        with step_lock:
+            now = time.time()
+            decision_time = now - last_action_time if last_action_time is not None else 0.0
+            last_action_time = now
+            step_counter += 1
+            tracker.log_submission_data(
+                step=step_counter,
+                state_data=game_state,
+                action_taken=button,
+                decision_time=decision_time,
+                state_hash=state_hash,
+                manual_mode=manual_mode,
+                milestone_override=latest_milestone,
+            )
+    except Exception as e:
+        logger.warning(f"Error logging to submission.log: {e}")
+
+
 @app.post("/action")
 async def take_action(request: ActionRequest):
-    """Take an action"""
-    global current_obs, step_count, recent_button_presses, action_queue, anticheat_tracker, step_counter, last_action_time
-    
-            # print( Action endpoint called with request: {request}")
-            # print( Request buttons: {request.buttons}")
-    
+    """Enqueue plain buttons or one action conditional on its observed scene."""
     if env is None:
-            # print( Emulator not initialized")
         raise HTTPException(status_code=400, detail="Emulator not initialized")
-    
-    try:
-        # Add all actions to the queue (handle both single actions and lists)
-        if request.buttons:
-            # Add ALL actions to the queue - let the game loop handle execution
-            print(f"📡 Server received actions: {request.buttons}")
-            print(f"📋 Action queue before extend: {action_queue}")
-            with memory_lock:
-                action_queue.extend(request.buttons)
-            print(f"📋 Action queue after extend: {action_queue}")
-            
-            # Track button presses for recent actions display
-            current_time = time.time()
-            for button in request.buttons:
-                # Add all buttons to recent actions (removed duplicate filtering for debugging)
-                recent_button_presses.append({
-                    "button": button,
-                    "timestamp": current_time
-                })
-            
-            # Update total actions count in metrics
-            with step_lock:
-                latest_metrics["total_actions"] = latest_metrics.get("total_actions", 0) + len(request.buttons)
-                
-                # Also update the LLM logger's action count for checkpoint persistence
-                try:
-                    from utils.llm_logger import get_llm_logger
-                    llm_logger = get_llm_logger()
-                    if llm_logger:
-                        llm_logger.cumulative_metrics["total_actions"] = latest_metrics["total_actions"]
-                        
-                        # Sync LLM logger's cumulative metrics back to latest_metrics
-                        # This ensures token usage and costs from LLM interactions are displayed
-                        cumulative_metrics_to_sync = ["total_tokens", "prompt_tokens", "completion_tokens", "total_cost", "total_llm_calls", "total_run_time"]
-                        for metric_key in cumulative_metrics_to_sync:
-                            if metric_key in llm_logger.cumulative_metrics:
-                                latest_metrics[metric_key] = llm_logger.cumulative_metrics[metric_key]
-                except Exception as e:
-                    logger.debug(f"Failed to sync metrics with LLM logger: {e}")
-            
-            # Keep only last 50 button presses to avoid memory issues
-            if len(recent_button_presses) > 50:
-                recent_button_presses = recent_button_presses[-50:]
+
+    with memory_lock:
+        if request.action_id is not None:
+            # With a one-result status slot, only one conditional action may
+            # be outstanding. Legacy actions can still queue before or after it.
+            if active_action_id is not None or any(isinstance(item, ActionRequest) for item in action_queue):
+                raise HTTPException(status_code=409, detail="A conditional action is already pending")
+            action_queue.append(request)
         else:
-            print(f" No buttons in request")
-        
-        # DON'T execute action here - let the game loop handle it from the queue
-        # This prevents conflicts between the API thread and pygame thread
-        
-        # Return immediate success - avoid all locks to prevent deadlocks
-        actions_added = len(request.buttons) if request.buttons else 0
-        
-            # print( Returning success, actions_added: {actions_added}, queue_length: {len(action_queue)}")
-        
-        # Log action to submission.log if anticheat tracker is available
-        if anticheat_tracker and request.buttons:
-            try:
-                # Calculate decision time
-                current_time = time.time()
-                if last_action_time is not None:
-                    decision_time = current_time - last_action_time
-                else:
-                    decision_time = 0.0  # First action
-                last_action_time = current_time
-                
-                # Get current game state for logging
-                game_state = env.get_comprehensive_state()
-                action_taken = request.buttons[0] if request.buttons else "NONE"  # Log first action
-                
-                # Create simple state hash
-                import hashlib
-                state_str = str(game_state)
-                state_hash = hashlib.md5(state_str.encode()).hexdigest()[:8]
-                
-                # Determine if this is manual mode (from client) or agent mode
-                # For now, assume manual mode if coming through API
-                manual_mode = request.source == "manual" if hasattr(request, 'source') else True
-                
-                # Get the latest milestone from the emulator's milestone tracker
-                # First, trigger an immediate milestone check to ensure current state is detected
-                latest_milestone = "NONE"
-                if env and hasattr(env, 'milestone_tracker'):
-                    try:
-                        # Force an immediate milestone check before logging
-                        env.check_and_update_milestones(game_state)
-                    except Exception as e:
-                        logger.debug(f"Error during immediate milestone check: {e}")
-                    
-                    milestone_name, split_time, total_time = env.milestone_tracker.get_latest_milestone_info()
-                    latest_milestone = milestone_name if milestone_name != "NONE" else "NONE"
-                
-                # Log the action
-                step_counter += 1
-                anticheat_tracker.log_submission_data(
-                    step=step_counter,
-                    state_data=game_state,
-                    action_taken=action_taken,
-                    decision_time=decision_time,
-                    state_hash=state_hash,
-                    manual_mode=manual_mode,
-                    milestone_override=latest_milestone
-                )
-                
-            except Exception as e:
-                logger.warning(f"Error logging to submission.log: {e}")
-        
-        # Return lightweight response without any lock acquisition
-        return {
-            "status": "success", 
-            "actions_queued": actions_added,
-            "queue_length": len(action_queue),  # action_queue access is atomic for lists
-            "message": f"Added {actions_added} actions to queue"
-        }
-            
-    except Exception as e:
-            # print( Exception in action endpoint: {e}")
-        logger.error(f"Error taking action: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+            action_queue.extend(request.buttons)
+        queue_length = len(action_queue)
+
+    actions_added = len(request.buttons)
+    if request.action_id is None and request.buttons:
+        _record_action_metrics(request.buttons)
+        _log_action_submission(request.buttons[0], manual_mode=True)
+
+    return {
+        "status": "success",
+        "actions_queued": actions_added,
+        "queue_length": queue_length,
+        "message": f"Added {actions_added} actions to queue",
+    }
 
 @app.post("/generate_code")
 async def generate_code(request: CodeGenerationRequest = None):
@@ -1283,23 +1299,23 @@ async def execute_code(request: CodeExecutionRequest):
         )
 
 
+def _action_queue_empty():
+    return (not action_queue and current_action is None and
+            not action_frames_remaining and not release_frames_remaining)
+
+
 @app.get("/queue_status")
 async def get_queue_status():
-    """Get action queue status"""
-    global action_queue, current_action, action_frames_remaining, release_frames_remaining
-    
-    queue_empty = (len(action_queue) == 0 and 
-                   current_action is None and 
-                   action_frames_remaining == 0 and 
-                   release_frames_remaining == 0)
-    
-    return {
-        "queue_empty": queue_empty,
-        "queue_length": len(action_queue),
-        "current_action": current_action,
-        "action_frames_remaining": action_frames_remaining,
-        "release_frames_remaining": release_frames_remaining
-    }
+    """Read between completed frames; plain buttons do not replace the last receipt."""
+    with memory_lock:
+        return {
+            "queue_empty": _action_queue_empty(),
+            "queue_length": len(action_queue),
+            "current_action": current_action,
+            "action_frames_remaining": action_frames_remaining,
+            "release_frames_remaining": release_frames_remaining,
+            "last_action_result": last_action_result,
+        }
 
 @app.get("/state")
 async def get_comprehensive_state():
@@ -1308,39 +1324,49 @@ async def get_comprehensive_state():
         raise HTTPException(status_code=400, detail="Emulator not initialized")
     
     try:
-        # Use the emulator's built-in caching (100ms cache)
-        # This avoids expensive operations on rapid requests
-        state = env.get_comprehensive_state()
-        
-        # # Ensure game state is consistent with cached dialog state
-        # # Use the same cached dialog state as the status endpoint
-        # is_dialog = env._cached_dialog_state if env else False
-        # if is_dialog:
-        #     state["game"]["game_state"] = "dialog"
-        # else:
-        #     # Force overworld if not in dialog (respect 5-second timeout)
-        #     state["game"]["game_state"] = "overworld"
-        # Dialog state is already correctly set by get_game_state()
-        # No need to override - get_game_state() checks title, battle, menu, dialog in correct priority
-        # Overriding here would incorrectly change menu/battle/title to "overworld"
+        with memory_lock:
+            reader = env.memory_reader
+            screenshot = env.get_screenshot()
+            control_scene = _read_control_scene(env)
+            # The reader can capture RAM without triggering OCR. The emulator
+            # wrapper would recapture the screenshot if passed None.
+            state = reader.get_comprehensive_state() if reader else env.get_comprehensive_state(screenshot)
+            state["visual"]["screenshot"] = screenshot
+            if control_scene["mode"] is not None:
+                mode = state["game"]["game_state"] = control_scene["mode"]
+                state["game"]["dialogue_detected"] = {
+                    "has_dialogue": mode == "dialog",
+                    "confidence": float(mode == "dialog"),
+                    "reason": "Frame-locked control scene",
+                }
+            if env.milestone_tracker:
+                try:
+                    env.check_and_update_milestones(state)
+                except Exception as e:
+                    logger.debug(f"Error during milestone check in /state: {e}")
+                state["milestones"] = deepcopy(env.milestone_tracker.milestones)
+            with step_lock:
+                current_step = step_count
+            queue_length = len(action_queue)
 
-        # Check and update milestones before returning state
-        # This ensures agent gets the most up-to-date milestone information
-        if env and hasattr(env, 'milestone_tracker'):
+        # Preserve the reader's OCR preference using the already captured RAM
+        # text and pixels; only the expensive, image-only work runs unlocked.
+        detector = getattr(reader, "_ocr_detector", None)
+        if reader and detector is not None and screenshot is not None and reader._dialog_detection_enabled and reader._ocr_enabled:
             try:
-                env.check_and_update_milestones(state)
+                text = (detector.detect_dialogue_from_screenshot(screenshot) or "").strip()
+                if reader._is_ocr_meaningful_dialogue(text):
+                    state["game"]["dialog_text"] = state["game"].get("dialog_text") or text
+                else:
+                    state["game"]["dialog_text"] = None  # Suppress uncorroborated RAM text
             except Exception as e:
-                logger.debug(f"Error during milestone check in /state: {e}")
-
-        # Include milestones for storyline objective auto-completion
-        if env.milestone_tracker:
-            state["milestones"] = env.milestone_tracker.milestones
+                logger.debug(f"OCR validation failed: {e}")
         
         # Get map stitcher data for enhanced map display
         # Use the memory_reader's MapStitcher instance which has the accumulated data
         map_stitcher = None
-        if env and env.memory_reader and hasattr(env.memory_reader, '_map_stitcher'):
-            map_stitcher = env.memory_reader._map_stitcher
+        if reader and hasattr(reader, '_map_stitcher'):
+            map_stitcher = reader._map_stitcher
             num_areas = len(map_stitcher.map_areas) if map_stitcher and hasattr(map_stitcher, 'map_areas') else 0
             logger.debug(f"Using memory_reader's MapStitcher with {num_areas} areas")
         else:
@@ -1490,17 +1516,12 @@ async def get_comprehensive_state():
             # Remove the PIL image object to avoid serialization issues
             del state["visual"]["screenshot"]
         
-        with step_lock:
-            current_step = step_count
-        
-        # Include action queue info for multiprocess coordination
-        queue_length = len(action_queue)  # Action queue access is atomic for len()
-        
         return ComprehensiveStateResponse(
             visual=state["visual"],
             player=state["player"],
             game=state["game"],
             map=state["map"],
+            control_scene=control_scene,
             milestones=state.get("milestones", {}),
             location_connections=state.get("location_connections", {}),
             step_number=current_step,
@@ -2934,7 +2955,7 @@ def state_filepath(request):
 
 def require_idle_state():
     # Call only while holding memory_lock (also held by the input/frame loop).
-    if action_queue or current_action is not None or action_frames_remaining or release_frames_remaining:
+    if not _action_queue_empty():
         raise HTTPException(status_code=409, detail="Action queue is busy; wait before saving/loading")
 
 

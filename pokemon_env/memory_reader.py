@@ -2,6 +2,7 @@ from dataclasses import dataclass
 import struct
 from typing import Optional, Dict, Any, List, Tuple
 import logging
+import os
 import time
 
 from mgba._pylib import ffi, lib
@@ -25,7 +26,6 @@ class MemoryAddresses:
     PLAYER_TRAINER_ID = 0x0202573C
     PLAYER_SECRET_ID = 0x0202573E
     PLAYER_COINS = 0x02025744
-    PLAYER_BADGES = 0x02025748
     
     # Savestate object addresses (for money and coordinates)
     SAVESTATE_OBJECT_POINTER = 0x03005d8c
@@ -141,8 +141,15 @@ class MemoryAddresses:
     SYSTEM_FLAGS_START = 0x860
     DAILY_FLAGS_START = 0x920
     
-    # Save block addresses for flags
-    SAVE_BLOCK1_FLAGS_OFFSET = 0x1270  # Approximate offset for flags in SaveBlock1
+    # Stock English Emerald: pret/pokeemerald include/global.h, src/event_data.c
+    SAVE_BLOCK1_FLAGS_OFFSET = 0x1270
+    SAVE_BLOCK1_VARS_OFFSET = 0x139C
+    VARS_START = 0x4000
+    # include/constants/{flags,opponents,vars}.h
+    FLAG_SYS_POKEDEX_GET = 0x861
+    FLAG_BADGE01_GET = 0x867
+    TRAINER_GRUNT_PETALBURG_WOODS = 10
+    VAR_PETALBURG_GYM_STATE = 0x4085
 
 @dataclass
 class PokemonDataStructure:
@@ -537,10 +544,10 @@ class PokemonEmeraldReader:
             logger.warning(f"Failed to read battle state: {e}")
             return False
 
-    def is_in_dialog(self) -> bool:
-        """Check if currently in dialog state using enhanced pokeemerald-based detection"""
+    def is_in_dialog(self, *, for_control: bool = False) -> bool:
+        """Detect dialogue; control decisions must not expire with the FPS boost."""
         # Respect the dialog detection enabled flag
-        if not getattr(self, '_dialog_detection_enabled', True):
+        if not for_control and not getattr(self, '_dialog_detection_enabled', True):
             return False
             
         try:
@@ -548,7 +555,7 @@ class PokemonEmeraldReader:
             
             # Special case: if we're in an after_dialog state, force return False
             # This handles cases where the state file has residual dialog content
-            if hasattr(self, '_current_state_file') and self._current_state_file:
+            if not for_control and getattr(self, '_current_state_file', None):
                 if 'after_dialog' in self._current_state_file.lower():
                     logger.debug(f"Forcing dialog=False for after_dialog state: {self._current_state_file}")
                     return False
@@ -594,6 +601,8 @@ class PokemonEmeraldReader:
                 if dialog_state == 0xFF:
                     logger.debug(f"Original detection: Ignoring corrupted dialog_state=0xFF")
                     return False
+                if for_control:
+                    return True  # Valid live flags and text, regardless of FPS timer.
                 
                 # Check if this is new dialog content (different from last time)
                 is_new_dialog = (self._last_dialog_content != dialog_text)
@@ -623,6 +632,8 @@ class PokemonEmeraldReader:
                     logger.debug(f"Residual text detected (no dialog flags): dialog_state={dialog_state}, overworld_freeze={overworld_freeze}, text='{dialog_text[:50]}...'")
                     return False
             else:
+                if for_control:
+                    return False  # No unscripted dialogue evidence; don't change the FPS timer.
                 # No meaningful text, but we might have dialog flags set
                 # This could be a transition state or residual flags
                 if dialog_state > 0 or overworld_freeze > 0:
@@ -1113,18 +1124,61 @@ class PokemonEmeraldReader:
             logger.warning(f"Failed to read location: {e}")
             return "Unknown"
 
-    def read_badges(self) -> List[str]:
-        """Read obtained badges"""
+    def _read_event_save_block(self) -> Optional[int]:
+        """Resolve stock US Emerald rev 0's relocated SaveBlock1, if initialized."""
+        # A header identifies the supported retail layout, not arbitrary ROM hacks.
+        if bytes(self.memory.u8[0x080000AC:0x080000B0]) != b"BPEE" or self.memory.u8[0x080000BC] != 0:
+            return None
+        base = self._read_u32(self.addresses.SAVE_BLOCK1_PTR)
+        vars_end = self.addresses.SAVE_BLOCK1_VARS_OFFSET + 2 * 0x100
+        if base % 4 == 0 and 0x02000000 <= base <= 0x02040000 - vars_end:
+            return base
+        return None
+
+    def _read_save_flag(self, base: int, flag_id: int) -> bool:
+        offset, bit = divmod(flag_id, 8)
+        return bool(self._read_u8(base + self.addresses.SAVE_BLOCK1_FLAGS_OFFSET + offset) & (1 << bit))
+
+    def read_story_evidence(self) -> set[str]:
+        """Read durable story proof; locations and progress history are not evidence."""
         try:
-            badge_byte = self._read_u8(self.addresses.PLAYER_BADGES)
+            base = self._read_event_save_block()
+            if base is None:
+                return set()
+            addr = self.addresses
+            evidence = set()
+            # data/maps/LittlerootTown_ProfessorBirchsLab/scripts.inc: ReceivePokedex
+            if self._read_save_flag(base, addr.FLAG_SYS_POKEDEX_GET):
+                evidence.add("RECEIVED_POKEDEX")
+            # data/maps/PetalburgWoods/scripts.inc: both branches fight this same trainer.
+            # src/battle_setup.c records the defeated trainer flag, not its map position.
+            if self._read_save_flag(base, addr.TRAINER_FLAGS_START + addr.TRAINER_GRUNT_PETALBURG_WOODS):
+                evidence.add("TEAM_AQUA_GRUNT_DEFEATED")
+            # data/maps/PetalburgCity_Gym/scripts.inc: 1 after the first Norman/Wally
+            # conversation; 2 after Norman's post-tutorial "go collect badges" dialogue.
+            gym_var = addr.SAVE_BLOCK1_VARS_OFFSET + 2 * (addr.VAR_PETALBURG_GYM_STATE - addr.VARS_START)
+            gym_state = self._read_u16(base + gym_var)
+            if 1 <= gym_state <= 8:
+                evidence.add("DAD_FIRST_MEETING")
+            if 2 <= gym_state <= 8:
+                evidence.add("GYM_EXPLANATION")
+            # data/maps/RustboroCity_Gym/scripts.inc: RoxanneDefeated sets FLAG_BADGE01_GET.
+            if self._read_save_flag(base, addr.FLAG_BADGE01_GET):
+                evidence.update(("STONE_BADGE", "ROXANNE_DEFEATED"))
+            return evidence
+        except Exception as e:
+            self._rate_limited_warning(f"Failed to read story evidence: {e}", "story_evidence")
+            return set()
+
+    def read_badges(self) -> List[str]:
+        """Read the eight consecutive system flags, not a byte in the warp data."""
+        try:
+            base = self._read_event_save_block()
+            if base is None:
+                return []
             badge_names = ["Stone", "Knuckle", "Dynamo", "Heat", "Balance", "Feather", "Mind", "Rain"]
-            
-            obtained_badges = []
-            for i, badge_name in enumerate(badge_names):
-                if badge_byte & (1 << i):
-                    obtained_badges.append(badge_name)
-            
-            return obtained_badges
+            return [name for i, name in enumerate(badge_names)
+                    if self._read_save_flag(base, self.addresses.FLAG_BADGE01_GET + i)]
         except Exception as e:
             logger.warning(f"Failed to read badges: {e}")
             return []
@@ -2731,12 +2785,7 @@ class PokemonEmeraldReader:
                 logger.debug("Map stitcher disabled - waiting for PLAYER_HOUSE_ENTERED milestone")
                 return
             
-            # Get the global shared MapStitcher instance
-            if self._map_stitcher is None:
-                self._map_stitcher = map_stitcher_singleton.get_instance()
-                logger.info(f"Using shared MapStitcher instance with {len(self._map_stitcher.map_areas)} areas")
-                # Set up callback to save location connections when they change
-                self._setup_location_connections_callback()
+            stitcher = self._get_map_stitcher()
             
             # Get current map identifiers
             map_bank = self._read_u8(self.addresses.MAP_BANK)
@@ -2747,7 +2796,7 @@ class PokemonEmeraldReader:
             if not location_name or location_name == "Unknown":
                 # Try to resolve from map ID directly
                 try:
-                    map_id = self._map_stitcher.get_map_id(map_bank, map_number)
+                    map_id = stitcher.get_map_id(map_bank, map_number)
                     map_enum = MapLocation(map_id)
                     location_name = map_enum.name.replace('_', ' ').title()
                     logger.info(f"Resolved location name from map ID {map_id:04X}: {location_name}")
@@ -2780,22 +2829,22 @@ class PokemonEmeraldReader:
                 
             # Update the stitcher
             timestamp = time.time()
-            current_map_id = self._map_stitcher.get_map_id(map_bank, map_number)
+            current_map_id = stitcher.get_map_id(map_bank, map_number)
             
             # Try to update location name for existing areas if we have a better name
             if location_name and location_name.strip() and location_name != "Unknown":
-                if self._map_stitcher.update_location_name(current_map_id, location_name):
+                if stitcher.update_location_name(current_map_id, location_name):
                     # Location name was updated, save the changes and resync connections
-                    self._map_stitcher.save_to_file()
+                    stitcher.save_to_file()
                     # Skip sync - preserve existing location_connections data
                     # self._sync_warp_connections_to_state_formatter(force_rebuild=True)  # DISABLED - causes overwrites
                     
                 # Also try to resolve other unknown names using current memory reader state
-                if self._map_stitcher.resolve_unknown_location_names(memory_reader=self):
+                if stitcher.resolve_unknown_location_names(memory_reader=self):
                     logger.info("Resolved additional unknown location names using memory reader")
-                    self._map_stitcher.save_to_file()
+                    stitcher.save_to_file()
             
-            self._map_stitcher.update_map_area(
+            stitcher.update_map_area(
                 map_bank=map_bank,
                 map_number=map_number,
                 location_name=location_name,
@@ -2811,12 +2860,12 @@ class PokemonEmeraldReader:
             # Save more frequently to preserve accumulated map data
             if hasattr(self, '_last_stitcher_save'):
                 if timestamp - self._last_stitcher_save > 3.0:  # Save every 3 seconds
-                    self._map_stitcher.save_to_file()
+                    stitcher.save_to_file()
                     self._last_stitcher_save = timestamp
             else:
                 self._last_stitcher_save = timestamp
                 # Also save immediately on first update
-                self._map_stitcher.save_to_file()
+                stitcher.save_to_file()
 
         except Exception as e:
             # print( Failed to update map stitcher: {e}")
@@ -3012,6 +3061,33 @@ class PokemonEmeraldReader:
             logger.debug(f"Failed to get stitched map info: {e}")
             logger.debug(f"Full traceback: {traceback.format_exc()}")
             return {"available": False, "reason": f"Error: {e}"}
+
+    def _get_map_stitcher(self):
+        if self._map_stitcher is None:
+            if os.environ.get("POKEAGENT_OFFLINE") == "1":
+                from utils.map_stitcher import MapStitcher
+                self._map_stitcher = MapStitcher(load_existing=False)
+            else:
+                self._map_stitcher = map_stitcher_singleton.get_instance()
+            self._setup_location_connections_callback()
+        return self._map_stitcher
+
+    def save_map_stitcher_for_state(self, filename, *, strict=False):
+        self._get_map_stitcher().save_to_file(filename, strict=strict)
+
+    def restore_map_stitcher_for_state(self, filename):
+        from utils.map_stitcher import MapStitcher
+
+        # Restoring is a replacement, not a merge into the live map or cache.
+        stitcher = MapStitcher(load_existing=False)
+        if filename is not None:
+            stitcher.load_from_file(filename, strict=True)
+        stitcher.save_to_file(strict=True)
+        self._map_stitcher = stitcher
+        # If this generation was already mapping, keep mapping even when its
+        # milestone history lacks the early house split.
+        self._player_house_entered = bool(stitcher.map_areas)
+        self._setup_location_connections_callback()
 
     def update_map_stitcher_save_file(self, filename: str, is_cache_file: bool = False):
         """Update MapStitcher save file and sync connections
