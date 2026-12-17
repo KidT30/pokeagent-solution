@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="AI Agent Playing Pokémon Emerald with VLM-based Code Generation and Expert-Guided Reinforcement Learning">
+    <meta name="author" content="Junik Bae">
+
+    <!-- Open Graph meta tags -->
+    <meta property="og:title" content="Solving a 40-Minute Game with RL">
+    <meta property="og:description" content="1st Place Solution for NeurIPS 2025 Pokémon Emerald Speedrunning Challenge">
+    <meta property="og:image" content="static/images/emerald.png">
+    <meta property="og:type" content="website">
+
+    <title>Solving a 40-Minute Game with RL | NeurIPS 2025 PokéAgent Challenge</title>
+
+    <link rel="stylesheet" href="static/css/main.css">
+</head>
+<body>
+    <!-- Hero Section -->
+    <header class="hero">
+        <div class="hero-background">
+            <img src="static/images/emerald.png" alt="Pokemon Emerald" class="hero-bg-img">
+            <div class="hero-overlay"></div>
+        </div>
+        <div class="hero-content">
+            <p class="hero-badge">1st Place — NeurIPS 2025 PokéAgent Challenge</p>
+            <h1 class="hero-title">Solving a 40-Minute Game with RL</h1>
+            <p class="hero-subtitle">1st Place Solution for NeurIPS 2025 Pokémon Emerald Speedrunning Challenge</p>
+            <p class="hero-author">Junik Bae, Seoul National University</p>
+            <div class="hero-links">
+                <a href="https://github.com/heatz123/pokeagent-solution" target="_blank">GitHub</a>
+                <span class="separator">·</span>
+                <a href="https://www.youtube.com/@Heatzheatzheatz" target="_blank">YouTube</a>
+                <span class="separator">·</span>
+                <a href="https://pokeagent.github.io/" target="_blank">Challenge Page</a>
+            </div>
+        </div>
+    </header>
+
+    <main class="content">
+        <!-- Demo Videos Section -->
+        <section class="section">
+            <h2>Agent Demonstrations</h2>
+            <p class="section-intro">Watch our trained agent speedrun through Pokémon Emerald. The agent operates purely on raw pixels without any VLM at inference time.</p>
+
+            <div class="video-grid">
+                <div class="video-item">
+                    <video controls preload="metadata">
+                        <source src="static/videos/final1_2x.mp4" type="video/mp4">
+                    </video>
+                    <p class="video-caption"><strong>ROUTE101_TO_OLDALE</strong> — RL agent discovers efficient routing and autonomously selects RUN to skip wild battles (2x speed)</p>
+                </div>
+
+                <div class="video-item">
+                    <video controls preload="metadata">
+                        <source src="static/videos/final2_2x.mp4" type="video/mp4">
+                    </video>
+                    <p class="video-caption"><strong>EXIT_BIRCH_LAB</strong> — Agent learns to skip the Pokémon nickname input UI through emergent behavior (2x speed)</p>
+                </div>
+            </div>
+        </section>
+
+        <!-- Problem Definition Section -->
+        <section class="section">
+            <h2>The Challenge</h2>
+            <p class="section-intro">
+                The <a href="https://pokeagent.github.io/" target="_blank">NeurIPS 2025 PokéAgent Challenge</a> asks:
+                <em>Can we build an AI agent that speedruns Pokémon Emerald?</em>
+            </p>
+
+            <p>This is a uniquely difficult problem for two reasons:</p>
+
+            <ul class="challenge-list">
+                <li><strong>Long-horizon task</strong> — Reaching the first gym takes ~40 minutes of optimal play, requiring thousands of sequential decisions</li>
+                <li><strong>Requires near-optimal actions</strong> — Speedrunning demands efficiency; suboptimal actions compound into significant time loss</li>
+            </ul>
+        </section>
+
+        <!-- Existing Approaches Section -->
+        <section class="section">
+            <h2>Why Existing Approaches Fall Short</h2>
+
+            <div class="approach-comparison">
+                <div class="approach-item">
+                    <h3>LLM/VLM Agents</h3>
+                    <ul>
+                        <li class="pro">Can generate high-level plans and understand game context</li>
+                        <li class="con">Often suboptimal at low-level control</li>
+                        <li class="con">High inference latency makes real-time play impractical</li>
+                    </ul>
+                </div>
+
+                <div class="approach-item">
+                    <h3>RL Agents</h3>
+                    <ul>
+                        <li class="con">Struggle with long-horizon tasks and sparse rewards</li>
+                        <li class="pro">Can achieve near-optimal performance with sufficient training</li>
+                        <li class="pro">Fast inference enables real-time play</li>
+                    </ul>
+                </div>
+            </div>
+
+            <p class="key-question">Can we combine the strengths of both?</p>
+        </section>
+
+        <!-- Our Approach Section -->
+        <section class="section">
+            <h2>Our Approach: VLM Code Expert + Expert-Guided RL</h2>
+
+            <figure class="method-figure">
+                <img src="static/images/figure1.png" alt="Overview of Scripted Policy Distillation (SPD)">
+                <figcaption>
+                    <strong>Overview of Scripted Policy Distillation (SPD).</strong> Our approach consists of three stages.<br><br>
+                    <strong>(1) Subgoal Generation:</strong> Given a long-horizon task specification, an LLM decomposes the task into sequential subgoals, each paired with an executable success-condition function <code>success_cond(state)</code> that determines task completion.<br><br>
+                    <strong>(2) Scripted Policy Generation:</strong> For each subgoal, the LLM generates a scripted policy that maps states to actions. The policy can invoke a VLM tool (<code>extract_feature</code>) to parse visual information not available in the structured state, and uses logging statements (<code>print(log)</code>) to record execution traces for later analysis. The policy interacts with the environment until <code>success_cond</code> returns true or a timeout occurs. On failure, the LLM analyzes the logged traces and revises either the policy code or the subgoal specification.<br><br>
+                    <strong>(3) Script-Guided RL:</strong> Once all scripted policies succeed reliably, we distill them into neural network policies via supervised learning on expert trajectories, followed by reinforcement learning with expert action guidance. The resulting neural policy exhibits more efficient behavior than policies trained without distillation.
+                </figcaption>
+            </figure>
+        </section>
+
+        <!-- Results Section -->
+        <section class="section">
+            <h2>Results</h2>
+
+            <h3>NeurIPS 2025 PokéAgent Challenge Leaderboard</h3>
+            <div class="table-wrapper">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Rank</th>
+                            <th>Team</th>
+                            <th>Method</th>
+                            <th>Time to First Gym</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr class="highlight-row">
+                            <td>🥇 1st</td>
+                            <td><strong>Ours</strong></td>
+                            <td>VLM Code Expert + Expert-Guided RL</td>
+                            <td><strong>40:13</strong></td>
+                        </tr>
+                        <tr>
+                            <td>🥈 2nd</td>
+                            <td>Hamburg PokeRunners</td>
+                            <td>PPO with recurrent network</td>
+                            <td>01:14:43</td>
+                        </tr>
+                        <tr>
+                            <td>🥉 3rd</td>
+                            <td>anthonys</td>
+                            <td>Tool-Calling VLM Policy</td>
+                            <td>01:29:17</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+
+            <h3>Quantitative Analysis</h3>
+            <p>Expert-guided RL significantly outperforms both naive RL and expert-only baselines:</p>
+
+            <div class="table-wrapper">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Milestone</th>
+                            <th>Naive RL</th>
+                            <th>Expert-only</th>
+                            <th>Expert-guided RL</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr>
+                            <td>LITTLEROOT_TO_ROUTE101</td>
+                            <td class="fail">timeout</td>
+                            <td>90.15 steps (±33.7)</td>
+                            <td class="best"><strong>55.75 steps (±12.9)</strong></td>
+                        </tr>
+                        <tr>
+                            <td>EXIT_BIRCH_LAB</td>
+                            <td class="fail">timeout</td>
+                            <td>64.40 steps (±1.0)</td>
+                            <td class="best"><strong>56.35 steps (±1.1)</strong></td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+
+            <h3>Emergent Behaviors</h3>
+            <p>The RL agent discovered strategies <em>not explicitly encoded</em> in the expert code:</p>
+            <ul>
+                <li><strong>Efficient route selection</strong> — avoiding unnecessary detours</li>
+                <li><strong>Skipping wild battles</strong> — using RUN to quickly exit encounters</li>
+                <li><strong>UI optimization</strong> — skipping nickname input via START+A combo</li>
+            </ul>
+        </section>
+
+        <!-- Abstract/Summary Section -->
+        <section class="section">
+            <h2>Summary</h2>
+            <p>
+                We present a <strong>knowledge-based, expert-guided reinforcement learning approach</strong> for playing Pokémon Emerald.
+                Our method externalizes the game knowledge of a Vision-Language Model (VLM) into Python code expert policies,
+                which serve as teachers for training pixel-based neural network agents.
+            </p>
+            <p>
+                The trained agent ranked <strong>1st place</strong> on the NeurIPS 2025 PokéAgent Challenge Speedrun track,
+                achieving the first gym (Roxanne) in <strong>40 minutes and 13 seconds</strong> — without complex reward
+                engineering or large-scale human demonstrations.
+            </p>
+        </section>
+    </main>
+
+    <!-- Footer -->
+    <footer class="footer">
+        <div class="footer-content">
+            <p>© 2025 Junik Bae, Seoul National University</p>
+            <p>
+                <a href="https://github.com/heatz123/pokeagent-solution" target="_blank">GitHub</a>
+                <span class="separator">·</span>
+                <a href="https://github.com/heatz123/pokeagent-solution/blob/main/LICENSE" target="_blank">MIT License</a>
+            </p>
+        </div>
+    </footer>
+</body>
+</html>

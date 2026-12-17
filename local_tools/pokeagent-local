@@ -1,0 +1,7 @@
+#!/bin/sh
+# Portable launcher for this checkout; leaves other installations alone.
+set -eu
+SCRIPT=$(readlink -f -- "$0")
+ROOT=$(CDPATH= cd -- "$(dirname -- "$SCRIPT")/.." && pwd)
+unset PYTHONPATH
+exec "$ROOT/.venv/bin/python" "$ROOT/local_tools/cli.py" "$@"

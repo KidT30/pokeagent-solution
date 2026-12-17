@@ -1,0 +1,72 @@
+# Runtime state and downloaded dependencies (never source backup)
+/.local-runtime/
+/.local-models/
+/.local-python/
+/.local-tools/
+/.venv/
+venv/
+env/
+**/.pokeagent_cache/
+**/.pokeagent_cache_backup_*/
+
+# User-supplied game data, saves, histories and weights
+*.gba
+*.gb
+*.gbc
+*.nds
+*.sav
+*.srm
+*.state
+*.ss0
+*.ss1
+*.pkl
+*.pickle
+*.safetensors
+*.gguf
+*.pt
+*.pth
+/Emerald-GBAdvance/
+/tests/states/
+
+# Credentials and machine-specific settings
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.pypirc
+.vscode/
+.idea/
+
+# Python/native build output and test artifacts
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+
+# Generated logs, recordings and training outputs
+*.log
+*.out
+*.mp4
+llm_logs/
+llm_log_*
+wandb/
+videos/
+dagger_logs/
+dagger_videos/
+dagger_pipeline_results/
+.expert_snapshots_*/
+.milestone_trainer_cache/
+.process_backup/
+.DS_Store
+
+# Source tests and documentation are intentionally NOT ignored.

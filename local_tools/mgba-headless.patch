@@ -1,0 +1,14 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index deb7714..8ade742 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -901,6 +901,9 @@ if(NOT SKIP_LIBRARY)
+ 	endif()
+ 
+ 	if(BUILD_SHARED)
++        # Local headless profile: retain FFmpeg image scaling/e-reader symbols,
++        # omit the unused legacy recorder incompatible with FFmpeg 9+.
++        list(FILTER SRC EXCLUDE REGEX "/ffmpeg-encoder\\.c$")
+ 		add_library(${BINARY_NAME} SHARED ${SRC} ${VFS_SRC})
+ 		set(EXPORT_DEFINES MGBA_DLL)
+ 		if(BUILD_STATIC)
